@@ -68,3 +68,9 @@ See [`RUNBOOK.md`](RUNBOOK.md) for all CLI flags, security hardening steps, and 
   - Risk levels reflect **LAN exposure** (a vulnerability reachable on the local network is not necessarily exposed on the WAN).
   - Port profiles balance speed (`veloce`/`top100` + targeted UDP/NSE) against full 65,535-port scans (`tutte`).
 - **Authorized Use Only**: run only on networks you own or have explicit permission to test.
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
