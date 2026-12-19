@@ -405,21 +405,175 @@ def scansiona_udp_mirata(ip_vivi):
         return {}
 
 
+def parsa_xml_nse(xml_text):
+    """Estrae rilievi di sicurezza mirati dagli script NSE (ssl-cert, ssl-enum-ciphers, smb2-security-mode, snmp-info)."""
+    risultati = {}
+    if not xml_text or not xml_text.strip():
+        return risultati
+    radice = ET.fromstring(xml_text)
+    oggi = datetime.now().date()
+
+    def _estrai_kv_table(tbl_elem):
+        if tbl_elem is None:
+            return {}
+        return {
+            e.attrib.get("key", ""): (e.text or "").strip()
+            for e in tbl_elem.findall("elem")
+            if e.attrib.get("key")
+        }
+
+    def _analizza_script(sid, out_txt, script_elem, porta_label, out_list):
+        out_l = (out_txt or "").lower()
+        if sid == "ssl-cert":
+            na_elem = script_elem.find(".//elem[@key='notAfter']")
+            na_str = (na_elem.text or "").strip() if na_elem is not None and na_elem.text else ""
+            if not na_str:
+                m_na = re.search(r"Not valid after:\s*(\d{4}-\d{2}-\d{2})", out_txt or "")
+                na_str = m_na.group(1) if m_na else ""
+            if na_str:
+                try:
+                    dt_na = datetime.strptime(na_str[:10], "%Y-%m-%d").date()
+                    if dt_na < oggi:
+                        out_list.append({
+                            "tipo": "tls_scaduto", "livello": "Medio", "porta": porta_label,
+                            "dettaglio": f"Certificato TLS scaduto ({na_str[:10]})",
+                            "azione": "Rinnovare il certificato TLS del servizio HTTPS.",
+                        })
+                except ValueError:
+                    pass
+            subj = _estrai_kv_table(script_elem.find("./table[@key='subject']"))
+            iss = _estrai_kv_table(script_elem.find("./table[@key='issuer']"))
+            is_self = bool(subj and iss and subj == iss)
+            if not is_self and out_txt:
+                m_s = re.search(r"Subject:\s*(.+)", out_txt)
+                m_i = re.search(r"Issuer:\s*(.+)", out_txt)
+                if m_s and m_i and m_s.group(1).strip() == m_i.group(1).strip():
+                    is_self = True
+            if is_self:
+                out_list.append({
+                    "tipo": "tls_autofirmato", "livello": "Basso", "porta": porta_label,
+                    "dettaglio": "Certificato TLS autofirmato (non firmato da una CA fidata)",
+                    "azione": "Verificare l'autenticità del certificato autofirmato o installare un certificato firmato da CA interna se supportato.",
+                })
+        elif sid == "ssl-enum-ciphers":
+            obsoleti = []
+            for proto in ("SSLv3", "TLSv1.0", "TLSv1.1"):
+                if script_elem.find(f"./table[@key='{proto}']") is not None or proto.lower() in out_l:
+                    obsoleti.append(proto)
+            if obsoleti:
+                out_list.append({
+                    "tipo": "tls_obsoleto", "livello": "Alto", "porta": porta_label,
+                    "dettaglio": f"Protocolli crittografici obsoleti supportati ({', '.join(obsoleti)})",
+                    "azione": "Disabilitare SSLv3, TLS 1.0 e TLS 1.1 mantenendo attivi solo TLS 1.2/1.3.",
+                })
+        elif sid == "smb2-security-mode":
+            if any(k in out_l for k in ("enabled but not required", "not enabled", "disabled")):
+                out_list.append({
+                    "tipo": "smb_signing", "livello": "Alto", "porta": "445/tcp",
+                    "dettaglio": "SMB signing non obbligatorio (rischio attacchi SMB relay in LAN)",
+                    "azione": "Abilitare SMB signing obbligatorio nella configurazione Windows/Samba.",
+                })
+        elif sid == "snmp-info":
+            if (out_txt or "").strip():
+                out_list.append({
+                    "tipo": "snmp_pubblico", "livello": "Alto", "porta": "161/udp",
+                    "dettaglio": "SNMP risponde senza autenticazione (community di default es. public)",
+                    "azione": "Disabilitare SNMP o migrare a SNMPv3 con autenticazione e cifratura.",
+                })
+
+    for host in radice.findall("host"):
+        ip = ""
+        for addr in host.findall("address"):
+            if addr.attrib.get("addrtype") == "ipv4":
+                ip = addr.attrib.get("addr", "")
+                break
+        if not ip:
+            continue
+        findings = []
+        for port in host.findall("ports/port"):
+            proto = port.attrib.get("protocol", "tcp")
+            pid = port.attrib.get("portid", "")
+            p_lbl = f"{pid}/{proto}" if pid else proto
+            for sc in port.findall("script"):
+                _analizza_script(sc.attrib.get("id", ""), sc.attrib.get("output", ""), sc, p_lbl, findings)
+        for sc in host.findall("hostscript/script"):
+            _analizza_script(sc.attrib.get("id", ""), sc.attrib.get("output", ""), sc, "host", findings)
+        if findings:
+            visti, dedup = set(), []
+            for f in findings:
+                k = (f["tipo"], f["porta"])
+                if k not in visti:
+                    visti.add(k)
+                    dedup.append(f)
+            risultati[ip] = dedup
+    return risultati
+
+
+def esegui_controlli_nse(dispositivi):
+    """Esegue script NSE mirati (TLS, SMB, SNMP) solo sugli IP che espongono quelle porte."""
+    if not dispositivi:
+        return
+    tls_ips, tls_ports = [], set()
+    smb_ips, snmp_ips = [], []
+    for d in dispositivi:
+        ip = d.get("ip", "")
+        if not ip or ip == "Sconosciuto":
+            continue
+        p_tls = [p for p in d.get("porte", []) if p in (443, 8443)]
+        if p_tls:
+            tls_ips.append(ip)
+            tls_ports.update(str(p) for p in p_tls)
+        if 445 in d.get("porte", []):
+            smb_ips.append(ip)
+        if "161/udp" in d.get("porte_udp", []):
+            snmp_ips.append(ip)
+
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if not (tls_ips or smb_ips or (snmp_ips and is_root)):
+        return
+
+    print("[1c/4] Controlli NSE mirati (TLS / SMB / SNMP)...", flush=True)
+    mappa_nse = {}
+
+    def _run_nse(cmd):
+        try:
+            ris = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            for ip, flist in parsa_xml_nse(ris.stdout).items():
+                mappa_nse.setdefault(ip, []).extend(flist)
+        except Exception:
+            pass
+
+    if tls_ips:
+        _run_nse(["nmap", "-sT", "-Pn", "-p", ",".join(sorted(tls_ports)), "--script", "ssl-cert,ssl-enum-ciphers", "--host-timeout", "20s", "-oX", "-", *tls_ips])
+    if smb_ips:
+        _run_nse(["nmap", "-sT", "-Pn", "-p", "445", "--script", "smb2-security-mode", "--host-timeout", "20s", "-oX", "-", *smb_ips])
+    if snmp_ips and is_root:
+        _run_nse(["nmap", "-sU", "-Pn", "-p", "161", "--script", "snmp-info", "--max-retries", "1", "--host-timeout", "20s", "-oX", "-", *snmp_ips])
+
+    for d in dispositivi:
+        d["nse"] = mappa_nse.get(d.get("ip", ""), [])
+
+
 def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_servizi=False, profilo_porte="veloce", gateway_ip=""):
     porte_args, desc_porte = costruisci_argomenti_porte(profilo_porte)
     if modalita == "simulazione":
         print(f"[SIMULAZIONE] Scansione simulata su {sottorete} (porte: {desc_porte})...", flush=True)
         print("[SIMULAZIONE] Scansione UDP reale saltata (uso porte UDP simulate).", flush=True)
         return [
-            {"ip": "192.168.1.1", "mac": "00:1A:2B:3C:4D:5E", "vendor": "Cisco", "hostname": "Router-Ufficio", "porte": [80, 443], "porte_udp": ["53/udp", "123/udp", "161/udp"], "servizi": [{"nome": "Net-SNMP", "cpe": "", "ha_versione": False}], "upnp": ""},
-            {"ip": "192.168.1.10", "mac": "3C:22:FB:11:22:33", "vendor": "Apple", "hostname": "MacBook-Pro", "porte": [22, 443], "porte_udp": [], "servizi": [{"nome": "OpenSSH", "cpe": "", "ha_versione": False}], "upnp": ""},
-            {"ip": "192.168.1.15", "mac": "B4:A3:82:44:55:66", "vendor": "Hikvision", "hostname": "IPC-Ingresso", "porte": [80, 554], "porte_udp": [], "servizi": [{"nome": "Hikvision", "cpe": "", "ha_versione": False}], "upnp": ""},
-            {"ip": "192.168.1.20", "mac": "00:26:AB:77:88:99", "vendor": "Epson", "hostname": "EPSON-Ufficio", "porte": [80, 631, 9100], "porte_udp": [], "servizi": [{"nome": "CUPS", "cpe": "", "ha_versione": False}], "upnp": ""},
-            {"ip": "192.168.1.25", "mac": "D8:BB:C1:AA:BB:CC", "vendor": "Dell", "hostname": "DESKTOP-WIN11", "porte": [135, 445, 3389], "porte_udp": [], "servizi": [], "upnp": ""},
-            {"ip": "192.168.1.32", "mac": "FC:65:DE:12:34:56", "vendor": "Amazon", "hostname": "Echo-Dot-Cucina", "porte": [4070], "porte_udp": [], "servizi": [], "upnp": ""},
-            {"ip": "192.168.1.40", "mac": "11:22:33:99:88:77", "vendor": "Sconosciuto", "hostname": "esp32-sensor", "porte": [23, 80], "porte_udp": [], "servizi": [{"nome": "BusyBox", "cpe": "", "ha_versione": False}], "upnp": ""},
-            {"ip": "192.168.1.70", "mac": "00:11:32:88:99:00", "vendor": "Synology", "hostname": "Synology-NAS", "porte": [21, 80, 5000], "porte_udp": [], "servizi": [{"nome": "Synology DSM", "cpe": "", "ha_versione": False}], "upnp": ""},
-            {"ip": "192.168.1.80", "mac": "F2:11:22:33:44:55", "vendor": "MAC randomizzato (LAA)", "hostname": "iPhone-Random", "porte": [5000], "porte_udp": [], "servizi": [{"nome": "airtunes", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.1", "mac": "00:1A:2B:3C:4D:5E", "vendor": "Cisco", "hostname": "Router-Ufficio", "porte": [80, 443], "porte_udp": ["53/udp", "123/udp", "161/udp"], "servizi": [{"nome": "Net-SNMP", "cpe": "", "ha_versione": False}], "upnp": "", "nse": [
+                {"tipo": "tls_obsoleto", "livello": "Alto", "porta": "443/tcp", "dettaglio": "Protocolli crittografici obsoleti supportati (TLSv1.0, TLSv1.1)", "azione": "Disabilitare SSLv3, TLS 1.0 e TLS 1.1 mantenendo attivi solo TLS 1.2/1.3."},
+                {"tipo": "snmp_pubblico", "livello": "Alto", "porta": "161/udp", "dettaglio": "SNMP risponde senza autenticazione (community di default es. public)", "azione": "Disabilitare SNMP o migrare a SNMPv3 con autenticazione e cifratura."},
+            ]},
+            {"ip": "192.168.1.10", "mac": "3C:22:FB:11:22:33", "vendor": "Apple", "hostname": "MacBook-Pro", "porte": [22, 443], "porte_udp": [], "servizi": [{"nome": "OpenSSH", "cpe": "", "ha_versione": False}], "upnp": "", "nse": []},
+            {"ip": "192.168.1.15", "mac": "B4:A3:82:44:55:66", "vendor": "Hikvision", "hostname": "IPC-Ingresso", "porte": [80, 554], "porte_udp": [], "servizi": [{"nome": "Hikvision", "cpe": "", "ha_versione": False}], "upnp": "", "nse": []},
+            {"ip": "192.168.1.20", "mac": "00:26:AB:77:88:99", "vendor": "Epson", "hostname": "EPSON-Ufficio", "porte": [80, 631, 9100], "porte_udp": [], "servizi": [{"nome": "CUPS", "cpe": "", "ha_versione": False}], "upnp": "", "nse": []},
+            {"ip": "192.168.1.25", "mac": "D8:BB:C1:AA:BB:CC", "vendor": "Dell", "hostname": "DESKTOP-WIN11", "porte": [135, 445, 3389], "porte_udp": [], "servizi": [], "upnp": "", "nse": [
+                {"tipo": "smb_signing", "livello": "Alto", "porta": "445/tcp", "dettaglio": "SMB signing non obbligatorio (rischio attacchi SMB relay in LAN)", "azione": "Abilitare SMB signing obbligatorio nella configurazione Windows/Samba."},
+            ]},
+            {"ip": "192.168.1.32", "mac": "FC:65:DE:12:34:56", "vendor": "Amazon", "hostname": "Echo-Dot-Cucina", "porte": [4070], "porte_udp": [], "servizi": [], "upnp": "", "nse": []},
+            {"ip": "192.168.1.40", "mac": "11:22:33:99:88:77", "vendor": "Sconosciuto", "hostname": "esp32-sensor", "porte": [23, 80], "porte_udp": [], "servizi": [{"nome": "BusyBox", "cpe": "", "ha_versione": False}], "upnp": "", "nse": []},
+            {"ip": "192.168.1.70", "mac": "00:11:32:88:99:00", "vendor": "Synology", "hostname": "Synology-NAS", "porte": [21, 80, 5000], "porte_udp": [], "servizi": [{"nome": "Synology DSM", "cpe": "", "ha_versione": False}], "upnp": "", "nse": []},
+            {"ip": "192.168.1.80", "mac": "F2:11:22:33:44:55", "vendor": "MAC randomizzato (LAA)", "hostname": "iPhone-Random", "porte": [5000], "porte_udp": [], "servizi": [{"nome": "airtunes", "cpe": "", "ha_versione": False}], "upnp": "", "nse": []},
         ]
 
     if profilo_porte.strip().lower() == "tutte" and "/" in sottorete:
@@ -502,6 +656,7 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
             "porte_udp": [],
             "servizi": servizi_trovati,
             "upnp": "",
+            "nse": [],
         })
 
     ip_vivi = [d["ip"] for d in dispositivi if d["ip"] != "Sconosciuto"]
@@ -515,6 +670,8 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
                 if su["nome"] not in nomi_esistenti:
                     dev["servizi"].append(su)
                     nomi_esistenti.add(su["nome"])
+
+    esegui_controlli_nse(dispositivi)
 
     print(f"[2/4] Arricchimento nomi (UPnP / NetBIOS / mDNS) su {len(dispositivi)} host...", flush=True)
     mappa_upnp = scopri_ssdp_upnp(timeout=2.5, gateway_ip=gateway_ip)
@@ -679,6 +836,16 @@ def valuta_rischio_complessivo(dev, cat, note_porte, cve_dev):
         p_contesto += 10
     p_contesto = min(100, p_contesto)
 
+    nse_list = dev.get("nse", [])
+    nse_critici = [x for x in nse_list if x.get("livello") == "Alto"]
+    nse_medi = [x for x in nse_list if x.get("livello") == "Medio"]
+    if nse_critici:
+        p_porte = min(100, max(p_porte, 55) + 15)
+        p_contesto = min(100, p_contesto + 10)
+    elif nse_medi:
+        p_porte = min(100, max(p_porte, 35) + 5)
+        p_contesto = min(100, p_contesto + 5)
+
     if p_porte == 0 and p_cve == 0:
         return "Nessuno", 0, "0/100 (nessuna porta critica né CVE)", list(note_porte)
 
@@ -713,10 +880,13 @@ def valuta_rischio_complessivo(dev, cat, note_porte, cve_dev):
             tag_tc.append("CISA KEV")
         if ha_edb:
             tag_tc.append("Exploit-DB")
+        if nse_critici or nse_medi:
+            tag_tc.append("NSE")
         extra_tc = f" [{'+'.join(tag_tc)}]" if tag_tc else ""
         dettaglio = f"{indice}/100 (CVE {p_cve}{extra_tc}, Porte {p_porte}, Contesto {p_contesto})"
     else:
-        dettaglio = f"{indice}/100 (Porte {p_porte}, Contesto {p_contesto}, CVE 0)"
+        extra_nse = " [NSE]" if (nse_critici or nse_medi) else ""
+        dettaglio = f"{indice}/100 (Porte {p_porte}{extra_nse}, Contesto {p_contesto}, CVE 0)"
 
     note_finali = list(note_porte)
     if cve_dev:
@@ -725,6 +895,8 @@ def valuta_rischio_complessivo(dev, cat, note_porte, cve_dev):
         note_finali.append("Presente in CISA KEV (sfruttamento attivo noto)")
     if ha_edb:
         note_finali.append("Exploit pubblico disponibile su Exploit-DB")
+    for nf in (nse_critici + nse_medi):
+        note_finali.append(nf.get("dettaglio", ""))
     if dev.get("upnp"):
         note_finali.append("UPnP/SSDP attivo in rete locale")
 
@@ -1017,9 +1189,99 @@ def mappa_mitre_attack(dispositivo, cve_list):
 
 
 # ==========================================
+# 5C. STORICO & DIFF TRA SCANSIONI
+# ==========================================
+def costruisci_snapshot(rete_label, devs, cves):
+    """Crea uno snapshot JSON compatto indicizzato per IP."""
+    cve_per_ip = {}
+    for c in cves:
+        cve_per_ip.setdefault(c.get("IP", ""), set()).add(c.get("CVE", ""))
+    disp = {}
+    for r in devs:
+        ip = r.get("IP", "")
+        if not ip:
+            continue
+        porte = sorted({p.strip() for p in str(r.get("Porte_Aperte", "")).split(",") if p.strip()})
+        disp[ip] = {
+            "nome": r.get("Hostname") if r.get("Hostname") not in ("", "Sconosciuto", None) else r.get("Vendor", "Sconosciuto"),
+            "porte": porte,
+            "cve": sorted(cve_per_ip.get(ip, set())),
+        }
+    return {"timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"), "rete": rete_label, "dispositivi": disp}
+
+
+def calcola_diff_scansioni(prev_snap, curr_snap):
+    """Confronta due snapshot e restituisce un elenco sintetico delle differenze."""
+    if not prev_snap or "dispositivi" not in prev_snap:
+        return ["Prima scansione registrata per questa rete: nessuno storico precedente disponibile."]
+    prev_d = prev_snap.get("dispositivi", {})
+    curr_d = curr_snap.get("dispositivi", {})
+    prev_ips, curr_ips = set(prev_d.keys()), set(curr_d.keys())
+    diff = []
+
+    nuovi = sorted(curr_ips - prev_ips)
+    scomparsi = sorted(prev_ips - curr_ips)
+    if nuovi:
+        etichette = [f"{ip} ({curr_d[ip].get('nome', 'Sconosciuto')})" for ip in nuovi[:6]]
+        extra = f" (+{len(nuovi) - 6})" if len(nuovi) > 6 else ""
+        diff.append(f"Nuovi dispositivi ({len(nuovi)}): {', '.join(etichette)}{extra}.")
+    if scomparsi:
+        etichette = [f"{ip} ({prev_d[ip].get('nome', 'Sconosciuto')})" for ip in scomparsi[:6]]
+        extra = f" (+{len(scomparsi) - 6})" if len(scomparsi) > 6 else ""
+        diff.append(f"Dispositivi non più rilevati ({len(scomparsi)}): {', '.join(etichette)}{extra}.")
+
+    for ip in sorted(prev_ips & curr_ips):
+        p_old, p_new = set(prev_d[ip].get("porte", [])), set(curr_d[ip].get("porte", []))
+        c_old, c_new = set(prev_d[ip].get("cve", [])), set(curr_d[ip].get("cve", []))
+        if p_new - p_old:
+            diff.append(f"{ip}: nuove porte aperte ({', '.join(sorted(p_new - p_old))}).")
+        if p_old - p_new:
+            diff.append(f"{ip}: porte chiuse ({', '.join(sorted(p_old - p_new))}).")
+        if c_new - c_old:
+            diff.append(f"{ip}: nuove CVE rilevate ({', '.join(sorted(c_new - c_old))}).")
+        if c_old - c_new:
+            diff.append(f"{ip}: CVE non più presenti ({', '.join(sorted(c_old - c_new))}).")
+
+    if not diff:
+        ts_prev = prev_snap.get("timestamp", "precedente")
+        diff.append(f"Nessuna variazione rispetto all'ultima scansione ({ts_prev}).")
+    return diff
+
+
+def aggiorna_storico_e_diff(rete_label, devs, cves, modalita, history_dir=None):
+    """Legge lo snapshot precedente, calcola il diff e salva il nuovo snapshot in modalità reale."""
+    if modalita != "reale":
+        return ["Modalità simulazione: confronto storico attivo solo in modalità reale."]
+    if history_dir is None:
+        history_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".lanvulnscan_history")
+    rete_safe = re.sub(r"[^A-Za-z0-9._-]+", "_", rete_label or "lan").strip("_") or "lan"
+    snap_path = os.path.join(history_dir, f"last_{rete_safe}.json")
+
+    prev_snap = None
+    if os.path.exists(snap_path):
+        try:
+            with open(snap_path, "r", encoding="utf-8") as f:
+                prev_snap = json.load(f)
+        except Exception:
+            prev_snap = None
+
+    curr_snap = costruisci_snapshot(rete_label, devs, cves)
+    diff_righe = calcola_diff_scansioni(prev_snap, curr_snap)
+
+    try:
+        os.makedirs(history_dir, exist_ok=True)
+        with open(snap_path, "w", encoding="utf-8") as f:
+            json.dump(curr_snap, f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+    return diff_righe
+
+
+# ==========================================
 # 6. EXPORT WORD (.DOCX) FORMATTATO A TABELLE
 # ==========================================
-def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita="simulazione", ip_esclusi=None, profilo_porte="veloce (13 porte mirate)"):
+def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita="simulazione", ip_esclusi=None, profilo_porte="veloce (13 porte mirate)", nse_per_ip=None, diff_righe=None):
     def clean(val):
         s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(val if val is not None else ""))
         return xml_escape(s)
@@ -1135,6 +1397,11 @@ def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita
         body.append(tabella(["IP", "Nome / Produttore", "Categoria", "Rischio", "Porte", "CVE"], pan_rows, [1600, 2400, 2200, 1200, 1300, 900], col_livello_idx=3))
         body.append(p("", space_after=80))
 
+    if diff_righe:
+        body.append(p("Novità rispetto all'ultima scansione (Diff):", bold=True, color="1F4E78", size=21, space_before=60, space_after=40))
+        for dr in diff_righe:
+            body.append(p(f"• {dr}", color="333333", size=19, space_after=35))
+
     body.append(p("2. Dettaglio dei dispositivi rilevanti", bold=True, color="1F4E78", size=26, space_before=140, space_after=100, border_bottom=True))
     if not rilevanti:
         body.append(p("Nessun dispositivo con porte aperte, servizi in ascolto o criticità da segnalare.", space_after=80))
@@ -1224,6 +1491,9 @@ def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita
                 spiegazioni.append(f"• Vulnerabilità CVE moderate/basse ({len(cve_dev)} CVE, CVSS max {max_cvss_dev:.1f}): contribuiscono all'indice di rischio complessivo.")
         if r.get("UPnP"):
             spiegazioni.append("• UPnP/SSDP attivo: il dispositivo annuncia i propri servizi in rete locale (può aumentare la superficie esposta se il firmware non è aggiornato).")
+        nse_dev = (nse_per_ip or {}).get(ip, [])
+        for nf in nse_dev:
+            spiegazioni.append(f"• Controllo NSE ({nf.get('porta', '')}): {nf.get('dettaglio', '')}.")
 
         if spiegazioni:
             body.append(p("Cosa significano questi risultati (in parole semplici):", bold=True, color="1F4E78", size=21, space_before=110, space_after=50))
@@ -1286,6 +1556,10 @@ def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita
             for c in cve_dev:
                 if c.get("Patch_URL"):
                     azioni.append(f"Patch / Advisory ({c['CVE']}): {c['Patch_URL']}")
+        for nf in nse_dev:
+            az_nse = nf.get("azione", "")
+            if az_nse and az_nse not in azioni:
+                azioni.append(az_nse)
         if azioni:
             body.append(p("Azioni consigliate:", bold=True, color="1F4E78", size=21, space_before=100, space_after=50))
             for az in azioni:
@@ -1323,6 +1597,7 @@ def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita
     body.append(p("• Threat Context (Exploit-DB / CISA KEV / MITRE ATT&CK): searchsploit verifica exploit pubblici solo se installato localmente; CISA KEV usa cache locale aggiornata ogni 24h; la mappatura MITRE è difensiva e basata su regole.", space_after=40))
     body.append(p("• CVE e punteggio CVSS (0–10): vulnerabilità software note; valori >= 7.0 sono High/Critical e vanno verificati con l'amministratore per eventuali patch del produttore.", space_after=40))
     body.append(p("• MAC privati e nomi mancanti: smartphone e PC moderni usano MAC randomizzati LAA; i nomi vengono risolti dove possibile via DNS, NetBIOS, mDNS e UPnP.", space_after=40))
+    body.append(p("• Ambito d'uso e limiti: LANVulnscan è uno strumento leggero di discovery e triage non autenticato in LAN (non sostituisce Nessus, OpenVAS o Qualys). Host con firewall chiuso non sono ispezionabili internamente e le CVE da banner/CPE vanno sempre verificate rispetto a eventuali patch backportate.", space_after=40))
 
     doc_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
@@ -1380,7 +1655,7 @@ def main():
     if args.modalita == "reale" and not args.rete:
         print(f"[*] Sottoreti rilevate automaticamente: {', '.join(retes)}", flush=True)
 
-    devs, cves, ip_esclusi = [], [], []
+    devs, cves, ip_esclusi, nse_per_ip = [], [], [], {}
     cisa_kev = carica_cisa_kev() if args.cve else {}
     cache_edb = {}
     for r in retes:
@@ -1429,6 +1704,9 @@ def main():
                     time.sleep(6)
 
             risk_fin, indice_r, dett_r, note_fin = valuta_rischio_complessivo(d, cat, not_r, cve_dev)
+            nse_dev = d.get("nse", [])
+            if nse_dev:
+                nse_per_ip[d["ip"]] = nse_dev
             porte_tcp_str = ", ".join(str(x) for x in d["porte"])
             porte_udp_str = ", ".join(d.get("porte_udp", []))
             riga = {
@@ -1446,6 +1724,7 @@ def main():
                 "Porte_UDP": porte_udp_str,
                 "Servizi": ", ".join(s["nome"] for s in d["servizi"]),
                 "UPnP": d.get("upnp", ""),
+                "Controlli_NSE": "; ".join(f"{x['porta']}: {x['dettaglio']}" for x in nse_dev),
                 "Indizi": ", ".join(ind),
                 "Note_Rischio": "; ".join(note_fin) if note_fin else "Nessuna criticità evidente",
             }
@@ -1471,10 +1750,11 @@ def main():
             w.writeheader()
             w.writerows(cves)
 
+    diff_righe = aggiorna_storico_e_diff(", ".join(retes), devs, cves, args.modalita)
     docx = args.out_docx or f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
     if devs:
         print(f"[4/4] Generazione report Word: {docx}...", flush=True)
-        salva_word(docx, devs, cves, ", ".join(retes), args.modalita, ip_esclusi=ip_esclusi, profilo_porte=desc_porte)
+        salva_word(docx, devs, cves, ", ".join(retes), args.modalita, ip_esclusi=ip_esclusi, profilo_porte=desc_porte, nse_per_ip=nse_per_ip, diff_righe=diff_righe)
     print(f"Completato. DOCX salvato in {docx}", flush=True)
 
 

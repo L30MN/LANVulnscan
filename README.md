@@ -19,6 +19,8 @@ For my own personal/school workflow, the CLI flags, terminal messages, and gener
 - **0–100 Composite Risk Index**: combines exposed ports/protocols, verified **CVE/CVSS** severity, and device context (role, active UPnP, exposed service count) into `Alto` (High), `Medio` (Medium), `Basso` (Low), and `Nessuno` (None).
 - **Verified NIST NVD CVE Lookup (Zero False Positives)**: queries NVD API 2.0 using exact `cpeName` only (from `nmap -sV` or automatically resolved via NVD CPE API 2.0 for versioned services such as `libupnp`), filtering out `Rejected` / `disputed` entries and extracting official `Patch` / `Vendor Advisory` links.
 - **Threat Context (Exploit-DB, CISA KEV & MITRE ATT&CK)**: checks local `searchsploit` (when available on Kali, graceful fallback elsewhere), cross-references the **CISA KEV** catalog (24h local cache + `requiredAction`), maps findings to defensive **MITRE ATT&CK** techniques, and escalates the 0–100 risk score accordingly.
+- **Targeted Nmap NSE Checks (Automatic)**: runs `ssl-cert` & `ssl-enum-ciphers` on ports `443`/`8443` (expired/self-signed certs, SSLv3/TLS 1.0/TLS 1.1), `smb2-security-mode` on port `445` (SMB signing disabled/not required), and `snmp-info` on `161/udp` (root-only).
+- **Automatic Scan Diff**: saves compact per-subnet snapshots in `.lanvulnscan_history/` (gitignored) and highlights new/disappeared hosts, changed ports, and newly discovered CVEs in Section 1 of the Word report.
 - **Zero-Dependency Word (`.docx`) Report**: built in pure Python (`zipfile` + OOXML), featuring an executive summary, per-device cards for relevant hosts, a single-line summary for silent PCs/smartphones, CVE tables, and remediation recommendations.
 
 ---
@@ -48,5 +50,19 @@ sudo python3 lanvulnscan.py --modalita reale --cve --out-docx lan_report.docx
 .\run_scan.ps1 -Modalita reale -Sudo -Cve
 .\run_scan.ps1 -Modalita reale -Sudo -Cve -Porte top100
 ```
+*(You can save your VM username/name in a local gitignored `run_scan.local.json` file so you don't need to pass `-VmUser` every time.)*
 
 See [`RUNBOOK.md`](RUNBOOK.md) for all CLI flags, security hardening steps, and known limitations.
+
+---
+
+## Scope & Limitations
+
+- **Lightweight LAN Triage & Inventory**: `LANVulnscan` is designed for unauthenticated LAN discovery, device classification, and preliminary security triage in small networks, home labs, and authorized educational environments.
+- **Not an Enterprise VA Suite**: it does **not** replace full vulnerability assessment platforms such as Nessus, OpenVAS/Greenbone, or Qualys.
+- **Technical Limitations**:
+  - Unauthenticated scanning cannot inspect inside hosts with closed firewalls.
+  - CVE matching relies on service banners/CPEs (possible false positives from vendor-backported patches, or false negatives when banners are stripped/obfuscated).
+  - Risk levels reflect **LAN exposure** (a vulnerability reachable on the local network is not necessarily exposed on the WAN).
+  - Port profiles balance speed (`veloce`/`top100` + targeted UDP/NSE) against full 65,535-port scans (`tutte`).
+- **Authorized Use Only**: run only on networks you own or have explicit permission to test.

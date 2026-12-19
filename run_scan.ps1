@@ -12,11 +12,22 @@ param(
     [switch]$Sudo,
     [switch]$SalvaCsv,
     [string]$VmName = "VM Kali",
-    [string]$VmUser = "kali",
+    [string]$VmUser = "",
     [string]$VmIp = ""
 )
 
 $ErrorActionPreference = "Stop"
+
+$localCfgPath = Join-Path $PSScriptRoot "run_scan.local.json"
+if (Test-Path $localCfgPath) {
+    try {
+        $cfg = Get-Content $localCfgPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $VmUser -and $cfg.VmUser) { $VmUser = [string]$cfg.VmUser }
+        if (-not $PSBoundParameters.ContainsKey("VmName") -and $cfg.VmName) { $VmName = [string]$cfg.VmName }
+    } catch { }
+}
+if (-not $VmUser -and $env:LANVULNSCAN_USER) { $VmUser = $env:LANVULNSCAN_USER }
+if (-not $VmUser) { $VmUser = "kali" }
 
 # 1. Rileva IP della VM tramite VirtualBox Guest Additions se non specificato
 if (-not $VmIp) {
