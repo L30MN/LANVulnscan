@@ -16,7 +16,7 @@ Operational guide to run authorized network scans from a **Kali Linux VM**, clas
 2. **`nmap` XML Scan + Local Discovery**:
    - Default (`--porte veloce`): runs `nmap -sT [-sV] -p 21,22,23,80,443,445,554,631,3389,4070,5000,8001,9100 -oX - <target>`.
    - Extended profiles: `--porte top100` (`--top-ports 100`), `--porte top1000` (`--top-ports 1000`), `--porte tutte` (`-p-`, recommended for single-IP targets), or a custom list/range (e.g., `--porte 22,80,8080`).
-   - Targeted UDP scan (automatic when running with `sudo`/root): runs `nmap -sU -sV --version-intensity 0 -p 53,123,161 --max-retries 1 --host-timeout 15s -oX - <live_ips>` strictly keeping `state="open"` only (`161/udp` SNMP = **Medio** risk + MITRE `T1046`/`T1082`; `53/udp` DNS & `123/udp` NTP = informational).
+   - Targeted UDP scan (automatic when running with `sudo`/root): runs `nmap -sU -sV --version-intensity 2 -p 53,123,161 --max-retries 1 --host-timeout 15s -oX - <live_ips>` strictly keeping `state="open"` only (`161/udp` SNMP = **Medio** risk + MITRE `T1046`/`T1082`; `53/udp` DNS & `123/udp` NTP = informational).
    - Targeted NSE checks (automatic): runs `ssl-cert,ssl-enum-ciphers` on `443`/`8443`, `smb2-security-mode` on `445`, and `snmp-info` on `161/udp` (root-only), feeding findings into the risk score and Section 2.
    - Extracts IP, MAC, `Vendor` (with automatic randomized LAA MAC detection), hostname, open ports, services, and application `<cpe>` tags (`cpe:/a:...` converted to CPE 2.3).
    - Enriches unknown hostnames and UPnP services by querying **UPnP/SSDP** (`239.255.255.250:1900`), **NetBIOS** (`137/UDP`), and **mDNS** (`5353/UDP`), and excludes the scanner VM's own IP by default (override with `--includi-me`).

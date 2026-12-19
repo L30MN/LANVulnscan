@@ -393,7 +393,7 @@ def scansiona_udp_mirata(ip_vivi):
         return {}
     print(f"[1b/4] Scansione UDP mirata ({PORTE_UDP_MIRATE}) su {len(ip_vivi)} host vivi...", flush=True)
     comando = [
-        "nmap", "-sU", "-sV", "--version-intensity", "0",
+        "nmap", "-sU", "-sV", "--version-intensity", "2",
         "-p", PORTE_UDP_MIRATE, "--max-retries", "1", "--host-timeout", "15s",
         "-oX", "-", *ip_vivi,
     ]
