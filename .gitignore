@@ -1,0 +1,23 @@
+# Report e output di scansioni reali (contengono IP, MAC e vulnerabilità locali)
+reports/
+*.docx
+*.csv
+*.xlsx
+~$*
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Local secrets and SSH keys
+*.pem
+*.key
+*_ed25519*
+*_rsa*
+.env
+
+# Local-only Italian runbook
+RUNBOOK.it.md

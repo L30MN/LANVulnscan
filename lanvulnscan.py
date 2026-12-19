@@ -1,0 +1,1482 @@
+#!/usr/bin/env python3
+"""
+LANVulnscan — IoT & Network Scanner (V5)
+Individua dispositivi PC e non-PC in una LAN (nmap + ARP/NetBIOS/mDNS/UPnP),
+valuta il rischio, cerca CVE verificate su NIST NVD ed esporta un report Word (.docx).
+Usare SOLO su reti di proprietà o esplicitamente autorizzate.
+"""
+
+import argparse
+import csv
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import xml.etree.ElementTree as ET
+import zipfile
+from datetime import datetime
+from urllib.parse import quote
+from xml.sax.saxutils import escape as xml_escape
+
+try:
+    import requests
+except ImportError:
+    requests = None
+
+# ==========================================
+# 1. REGOLE DI CLASSIFICAZIONE E RISCHIO
+# ==========================================
+PESO_MAC = 3
+PESO_PORTA = 2
+PESO_HOSTNAME = 1
+
+PRODUTTORI_NON_PC = {
+    "B4:A3:82": ("Telecamera IP", "MAC Hikvision"),
+    "00:26:AB": ("Stampante", "MAC Epson"),
+    "FC:65:DE": ("Audio / Microfono Smart", "MAC Amazon Echo"),
+    "24:0A:C4": ("Dispositivo IoT", "MAC Espressif/ESP32"),
+    "00:11:32": ("NAS / Storage", "MAC Synology"),
+}
+
+PORTE_NON_PC = {
+    554: ("Telecamera IP", "Porta 554 (RTSP video)"),
+    9100: ("Stampante", "Porta 9100 (stampa RAW)"),
+    631: ("Stampante", "Porta 631 (stampa IPP)"),
+    4070: ("Audio / Microfono Smart", "Porta 4070 (smart speaker)"),
+    1883: ("Dispositivo IoT", "Porta 1883 (broker MQTT IoT)"),
+    23: ("Dispositivo IoT", "Porta 23 (Telnet aperta)"),
+    5000: ("NAS / Storage", "Porta 5000 (pannello NAS)"),
+}
+
+PAROLE_CHIAVE_HOSTNAME = {
+    "cam": "Telecamera IP",
+    "ipc": "Telecamera IP",
+    "print": "Stampante",
+    "epson": "Stampante",
+    "echo": "Audio / Microfono Smart",
+    "esp32": "Dispositivo IoT",
+    "sensor": "Dispositivo IoT",
+    "tv": "Smart TV",
+    "nas": "NAS / Storage",
+}
+
+PORTE_VELOCI = "21,22,23,80,443,445,554,631,3389,4070,5000,8001,9100"
+PORTE_UDP_MIRATE = "53,123,161"
+
+PORTE_UDP_RISCHIO = {
+    "161/udp": ("Medio", "SNMP (161/udp) esposto: può rivelare informazioni dettagliate su configurazione e stato dell'apparato se usa community di default (es. public)"),
+}
+
+PORTE_RISCHIO = {
+    21: ("Alto", "FTP (21) trasmette credenziali in chiaro"),
+    22: ("Basso", "SSH (22) esposto in rete locale"),
+    23: ("Alto", "Telnet (23) trasmette dati e password in chiaro"),
+    445: ("Alto", "SMB (445) condivisione file esposta in rete locale"),
+    5900: ("Alto", "VNC (5900) accesso desktop remoto spesso non cifrato"),
+    6379: ("Alto", "Redis (6379) database in-memory esposto in rete locale"),
+    554: ("Medio", "Flusso video RTSP (554) spesso non cifrato"),
+    1883: ("Medio", "MQTT (1883) broker IoT non cifrato"),
+    3306: ("Medio", "MySQL/MariaDB (3306) database esposto in rete locale"),
+    3389: ("Medio", "RDP (3389) Desktop Remoto esposto"),
+    5000: ("Medio", "Pannello web NAS (5000) esposto in HTTP"),
+    5432: ("Medio", "PostgreSQL (5432) database esposto in rete locale"),
+    80: ("Basso", "Interfaccia web HTTP (80) non cifrata"),
+    2222: ("Basso", "SSH alternativo (2222) esposto in rete locale"),
+    8000: ("Basso", "Servizio web HTTP alternativo (8000) non cifrato"),
+    8080: ("Basso", "Interfaccia web HTTP alternativa (8080) non cifrata"),
+}
+
+
+def costruisci_argomenti_porte(profilo_porte="veloce"):
+    """Converte il profilo (--porte) negli argomenti nmap e nella descrizione leggibile."""
+    p = (profilo_porte or "veloce").strip().lower()
+    if p == "veloce":
+        return ["-p", PORTE_VELOCI], "veloce (13 porte mirate)"
+    if p == "top100":
+        return ["--top-ports", "100"], "top100 (100 porte TCP più comuni)"
+    if p == "top1000":
+        return ["--top-ports", "1000"], "top1000 (1000 porte TCP più comuni)"
+    if p == "tutte":
+        return ["-p-"], "tutte (65.535 porte TCP)"
+    if re.match(r"^[0-9]+(?:[,-][0-9]+)*$", p):
+        return ["-p", p], f"personalizzato ({p})"
+    raise ValueError(f"Profilo porte non valido: '{profilo_porte}'. Usa veloce, top100, top1000, tutte o una lista (es. 22,80,8080).")
+
+ORDINE_RISCHIO = {"Nessuno": 0, "Basso": 1, "Medio": 2, "Alto": 3}
+
+VENDOR_RETE = (
+    "extreme networks", "cisco", "aruba", "ubiquiti", "mikrotik", "tp-link",
+    "netgear", "avm", "fritz", "technicolor", "sercomm", "sagemcom", "zte",
+    "d-link", "linksys", "zyxel", "huawei", "fortinet", "juniper", "ruckus", "fastweb",
+)
+VENDOR_CAM = ("hikvision", "dahua", "axis", "reolink", "foscam", "ezviz", "hanwha")
+VENDOR_STAMPANTI = ("epson", "brother", "canon", "xerox", "kyocera", "ricoh", "lexmark")
+VENDOR_NAS = ("synology", "qnap", "asustor", "buffalo", "western digital")
+VENDOR_IOT = (
+    "espressif", "tuya", "shelly", "allterco", "sonoff", "itead", "xiaomi",
+    "aqara", "raspberry pi", "tasmota", "bticino", "philips lighting", "signify", "meross", "tapo",
+)
+VENDOR_AUDIO = ("amazon", "sonos", "bose", "google", "echo")
+VENDOR_MEDIA = (
+    "samsung electronics", "lg electronics", "sony", "nintendo", "roku",
+    "hisense", "tcl",
+)
+VENDOR_PC = (
+    "apple", "dell", "lenovo", "intel", "hp ", "hewlett", "msi", "asustek",
+    "acer", "microsoft", "realtek", "oneplus", "motorola", "honor", "oppo", "realme",
+)
+
+
+# ==========================================
+# 2. RETE LOCALE & DISCOVERY NOMI
+# ==========================================
+def rileva_info_rete_locale():
+    """Restituisce (sottoreti_private, ip_locali_set, gateway_ip) da iproute2."""
+    sottoreti, ip_locali, gateway_ip = [], set(), ""
+    try:
+        out_route = subprocess.check_output(["ip", "-4", "route"], text=True)
+        for linea in out_route.splitlines():
+            parti = linea.split()
+            if not parti:
+                continue
+            if parti[0] == "default" and "via" in parti:
+                idx = parti.index("via")
+                if idx + 1 < len(parti):
+                    gateway_ip = parti[idx + 1]
+                continue
+            try:
+                rete = ipaddress.ip_network(parti[0], strict=False)
+                if rete.is_private and not rete.is_loopback:
+                    sottoreti.append(str(rete))
+            except ValueError:
+                pass
+    except Exception as e:
+        print(f"[!] Errore rilevamento route: {e}", flush=True)
+
+    try:
+        out_addr = subprocess.check_output(["ip", "-4", "-o", "addr", "show"], text=True)
+        for linea in out_addr.splitlines():
+            m = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", linea)
+            if m and not m.group(1).startswith("127."):
+                ip_locali.add(m.group(1))
+    except Exception:
+        pass
+
+    return sorted(set(sottoreti)), ip_locali, gateway_ip
+
+
+def is_mac_randomizzato(mac):
+    if not mac or mac == "00:00:00:00:00:00":
+        return False
+    try:
+        return (int(mac.split(":")[0], 16) & 0x02) != 0
+    except (ValueError, IndexError):
+        return False
+
+
+def scopri_ssdp_upnp(timeout=2.5, gateway_ip=""):
+    """Invia M-SEARCH SSDP multicast (e unicast sul gateway) ascoltando per l'intero timeout."""
+    risultati = {}
+    msg = (
+        "M-SEARCH * HTTP/1.1\r\n"
+        "HOST: 239.255.255.250:1900\r\n"
+        'MAN: "ssdp:discover"\r\n'
+        "MX: 1\r\n"
+        "ST: ssdp:all\r\n\r\n"
+    ).encode("ascii")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    sock.settimeout(0.3)
+    try:
+        sock.sendto(msg, ("239.255.255.250", 1900))
+        if gateway_ip:
+            sock.sendto(msg, (gateway_ip, 1900))
+        inizio = time.time()
+        fine = inizio + timeout
+        riprovato = False
+        while time.time() < fine:
+            if not riprovato and (time.time() - inizio) >= 0.6:
+                riprovato = True
+                sock.sendto(msg, ("239.255.255.250", 1900))
+                if gateway_ip and gateway_ip not in risultati:
+                    sock.sendto(msg, (gateway_ip, 1900))
+            try:
+                data, addr = sock.recvfrom(2048)
+                ip = addr[0]
+                if ip in risultati:
+                    continue
+                testo = data.decode("utf-8", errors="ignore")
+                srv = re.search(r"(?im)^SERVER:\s*(.+)$", testo)
+                if srv:
+                    risultati[ip] = srv.group(1).strip()[:120]
+            except socket.timeout:
+                continue
+            except Exception:
+                break
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return risultati
+
+
+def query_netbios_nome(ip, timeout=0.35):
+    """Query UDP NetBIOS NBSTAT (porta 137) per ottenere il nome host Windows/NAS."""
+    pkt = (
+        b"\x81\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+        b"\x20CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\x00\x00\x21\x00\x01"
+    )
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, (ip, 137))
+        data, _ = sock.recvfrom(1024)
+        if len(data) < 57:
+            return ""
+        num_names = data[56]
+        pos = 57
+        for _ in range(num_names):
+            if pos + 18 > len(data):
+                break
+            nome = data[pos:pos + 15].decode("ascii", errors="ignore").strip()
+            tipo = data[pos + 15]
+            flags = struct.unpack("!H", data[pos + 16:pos + 18])[0]
+            pos += 18
+            if (flags & 0x8000) == 0 and tipo in (0x00, 0x20) and nome:
+                return nome
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return ""
+
+
+def _leggi_nome_dns(data, offset):
+    labels, saltato, orig_end = [], False, offset
+    for _ in range(20):
+        if offset >= len(data):
+            break
+        ln = data[offset]
+        if ln == 0:
+            if not saltato:
+                orig_end = offset + 1
+            break
+        if (ln & 0xC0) == 0xC0:
+            if offset + 1 >= len(data):
+                break
+            ptr = ((ln & 0x3F) << 8) | data[offset + 1]
+            if not saltato:
+                orig_end = offset + 2
+                saltato = True
+            offset = ptr
+            continue
+        offset += 1
+        labels.append(data[offset:offset + ln].decode("utf-8", errors="ignore"))
+        offset += ln
+    return ".".join(l for l in labels if l), orig_end
+
+
+def query_mdns_ptr(ip, timeout=0.4):
+    """Query unicast mDNS PTR (5353/UDP) per risolvere nomi .local (Apple/Linux/IoT)."""
+    rev = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    qname = b"".join(bytes([len(p)]) + p.encode("ascii") for p in rev.split(".")) + b"\x00"
+    pkt = b"\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x0c\x00\x01"
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(timeout)
+    try:
+        sock.sendto(pkt, (ip, 5353))
+        data, _ = sock.recvfrom(1024)
+        if len(data) < 12:
+            return ""
+        qdcount, ancount = struct.unpack("!HH", data[4:8])
+        pos = 12
+        for _ in range(qdcount):
+            _, pos = _leggi_nome_dns(data, pos)
+            pos += 4
+        for _ in range(ancount):
+            _, pos = _leggi_nome_dns(data, pos)
+            if pos + 10 > len(data):
+                break
+            rtype, _, _, rdlen = struct.unpack("!HHIH", data[pos:pos + 10])
+            pos += 10
+            if rtype == 12:
+                nome, _ = _leggi_nome_dns(data, pos)
+                return nome.removesuffix(".local")
+            pos += rdlen
+    except Exception:
+        pass
+    finally:
+        sock.close()
+    return ""
+
+
+# ==========================================
+# 3. RACCOLTA DATI (SIMULAZIONE O NMAP REALE)
+# ==========================================
+def cpe22_to_23(cpe22, versione_fallback=""):
+    if not cpe22 or not cpe22.startswith("cpe:/"):
+        return "", False
+    parti = cpe22[5:].split(":")
+    if len(parti) < 3:
+        return "", False
+    part, vendor, product = parti[0] or "*", parti[1] or "*", parti[2] or "*"
+    version = parti[3] if len(parti) > 3 and parti[3] else "*"
+    if version in ("*", "-") and versione_fallback:
+        m = re.match(r"^(\d+(?:\.\d+)+)", versione_fallback.strip())
+        if m:
+            version = m.group(1)
+    campi = [part, vendor, product, version, "*", "*", "*", "*", "*", "*", "*"]
+    return "cpe:2.3:" + ":".join(campi), version not in ("*", "-")
+
+
+def parsa_xml_udp(xml_text):
+    """Estrae SOLO le porte UDP con state='open' (scarta open|filtered, closed, filtered)."""
+    risultati = {}
+    if not xml_text or not xml_text.strip():
+        return risultati
+    radice = ET.fromstring(xml_text)
+    for host in radice.findall("host"):
+        stato = host.find("status")
+        if stato is not None and stato.attrib.get("state") != "up":
+            continue
+        ip = ""
+        for addr in host.findall("address"):
+            if addr.attrib.get("addrtype") == "ipv4":
+                ip = addr.attrib.get("addr", "")
+                break
+        if not ip:
+            continue
+        porte_udp, servizi_udp, nomi_visti = [], [], set()
+        for port in host.findall("ports/port"):
+            if port.attrib.get("protocol") != "udp":
+                continue
+            stato_porta = port.find("state")
+            if stato_porta is None or stato_porta.attrib.get("state") != "open":
+                continue
+            pid = port.attrib.get("portid", "")
+            if pid:
+                porte_udp.append(f"{pid}/udp")
+            serv_elem = port.find("service")
+            if serv_elem is not None:
+                prodotto = serv_elem.attrib.get("product", "").strip()
+                versione = serv_elem.attrib.get("version", "").strip()
+                nome_serv = f"{prodotto} {versione}".strip()
+                if nome_serv and re.search(r"[A-Za-z0-9]", nome_serv) and nome_serv not in nomi_visti:
+                    nomi_visti.add(nome_serv)
+                    cpes = [c.text.strip() for c in serv_elem.findall("cpe") if c.text]
+                    cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), cpes[0] if cpes else "")
+                    cpe23, ha_versione = cpe22_to_23(cpe_scelto, versione)
+                    m_ver = re.search(r"(\d+(?:\.\d+)+)", versione or nome_serv)
+                    servizi_udp.append({
+                        "nome": nome_serv,
+                        "prodotto": prodotto,
+                        "versione_num": m_ver.group(1) if m_ver else "",
+                        "cpe": cpe23,
+                        "ha_versione": ha_versione,
+                    })
+        if porte_udp or servizi_udp:
+            risultati[ip] = {"porte_udp": porte_udp, "servizi": servizi_udp}
+    return risultati
+
+
+def scansiona_udp_mirata(ip_vivi):
+    """Esegue scansione UDP mirata (53,123,161) sugli host vivi solo se in esecuzione come root."""
+    if not ip_vivi:
+        return {}
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        print("[*] Scansione UDP mirata (53,123,161) saltata: richiede privilegi di root (sudo).", flush=True)
+        return {}
+    print(f"[1b/4] Scansione UDP mirata ({PORTE_UDP_MIRATE}) su {len(ip_vivi)} host vivi...", flush=True)
+    comando = [
+        "nmap", "-sU", "-sV", "--version-intensity", "0",
+        "-p", PORTE_UDP_MIRATE, "--max-retries", "1", "--host-timeout", "15s",
+        "-oX", "-", *ip_vivi,
+    ]
+    try:
+        ris = subprocess.run(comando, capture_output=True, text=True, check=True)
+        return parsa_xml_udp(ris.stdout)
+    except Exception as e:
+        print(f"[!] Avviso: scansione UDP mirata non riuscita ({e}); proseguo con i soli dati TCP.", flush=True)
+        return {}
+
+
+def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_servizi=False, profilo_porte="veloce", gateway_ip=""):
+    porte_args, desc_porte = costruisci_argomenti_porte(profilo_porte)
+    if modalita == "simulazione":
+        print(f"[SIMULAZIONE] Scansione simulata su {sottorete} (porte: {desc_porte})...", flush=True)
+        print("[SIMULAZIONE] Scansione UDP reale saltata (uso porte UDP simulate).", flush=True)
+        return [
+            {"ip": "192.168.1.1", "mac": "00:1A:2B:3C:4D:5E", "vendor": "Cisco", "hostname": "Router-Ufficio", "porte": [80, 443], "porte_udp": ["53/udp", "123/udp", "161/udp"], "servizi": [{"nome": "Net-SNMP", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.10", "mac": "3C:22:FB:11:22:33", "vendor": "Apple", "hostname": "MacBook-Pro", "porte": [22, 443], "porte_udp": [], "servizi": [{"nome": "OpenSSH", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.15", "mac": "B4:A3:82:44:55:66", "vendor": "Hikvision", "hostname": "IPC-Ingresso", "porte": [80, 554], "porte_udp": [], "servizi": [{"nome": "Hikvision", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.20", "mac": "00:26:AB:77:88:99", "vendor": "Epson", "hostname": "EPSON-Ufficio", "porte": [80, 631, 9100], "porte_udp": [], "servizi": [{"nome": "CUPS", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.25", "mac": "D8:BB:C1:AA:BB:CC", "vendor": "Dell", "hostname": "DESKTOP-WIN11", "porte": [135, 445, 3389], "porte_udp": [], "servizi": [], "upnp": ""},
+            {"ip": "192.168.1.32", "mac": "FC:65:DE:12:34:56", "vendor": "Amazon", "hostname": "Echo-Dot-Cucina", "porte": [4070], "porte_udp": [], "servizi": [], "upnp": ""},
+            {"ip": "192.168.1.40", "mac": "11:22:33:99:88:77", "vendor": "Sconosciuto", "hostname": "esp32-sensor", "porte": [23, 80], "porte_udp": [], "servizi": [{"nome": "BusyBox", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.70", "mac": "00:11:32:88:99:00", "vendor": "Synology", "hostname": "Synology-NAS", "porte": [21, 80, 5000], "porte_udp": [], "servizi": [{"nome": "Synology DSM", "cpe": "", "ha_versione": False}], "upnp": ""},
+            {"ip": "192.168.1.80", "mac": "F2:11:22:33:44:55", "vendor": "MAC randomizzato (LAA)", "hostname": "iPhone-Random", "porte": [5000], "porte_udp": [], "servizi": [{"nome": "airtunes", "cpe": "", "ha_versione": False}], "upnp": ""},
+        ]
+
+    if profilo_porte.strip().lower() == "tutte" and "/" in sottorete:
+        print("[!] Avviso: profilo 'tutte' (-p-) su una sottorete CIDR può richiedere molto tempo; consigliato su un singolo IP.", flush=True)
+    comando = ["nmap", "-sT", *porte_args, "-oX", "-"]
+    if rileva_servizi:
+        comando.insert(2, "-sV")
+    comando.extend(sottorete.split())
+
+    print(f"[1/4] Scansione nmap su {sottorete} (porte: {desc_porte})...", flush=True)
+    try:
+        risultato = subprocess.run(comando, capture_output=True, text=True, check=True)
+    except FileNotFoundError:
+        print("Errore: 'nmap' non trovato. Installalo prima di usare la modalità reale.")
+        sys.exit(1)
+    except subprocess.CalledProcessError as e:
+        print(f"Errore durante l'esecuzione di nmap:\n{e.stderr}")
+        sys.exit(1)
+
+    dispositivi = []
+    radice = ET.fromstring(risultato.stdout)
+
+    for host in radice.findall("host"):
+        stato = host.find("status")
+        if stato is None or stato.attrib.get("state") != "up":
+            continue
+
+        ip, mac, vendor, hostname = "Sconosciuto", "00:00:00:00:00:00", "Sconosciuto", "Sconosciuto"
+        for addr in host.findall("address"):
+            if addr.attrib.get("addrtype") == "ipv4":
+                ip = addr.attrib.get("addr")
+            elif addr.attrib.get("addrtype") == "mac":
+                mac = addr.attrib.get("addr")
+                vendor = addr.attrib.get("vendor", "").strip() or "Sconosciuto"
+        if vendor == "Sconosciuto" and is_mac_randomizzato(mac):
+            vendor = "MAC randomizzato (LAA)"
+
+        host_elem = host.find("hostnames/hostname")
+        if host_elem is not None:
+            hostname = host_elem.attrib.get("name")
+
+        porte_aperte, servizi_trovati, nomi_visti = [], [], set()
+        for port in host.findall("ports/port"):
+            stato_porta = port.find("state")
+            if stato_porta is not None and stato_porta.attrib.get("state") == "open":
+                porte_aperte.append(int(port.attrib.get("portid")))
+                serv_elem = port.find("service")
+                if serv_elem is not None:
+                    prodotto = serv_elem.attrib.get("product", "").strip()
+                    versione = serv_elem.attrib.get("version", "").strip()
+                    nome_serv = f"{prodotto} {versione}".strip()
+                    if not nome_serv or not re.search(r"[A-Za-z0-9]", nome_serv):
+                        continue
+                    if nome_serv in nomi_visti:
+                        continue
+                    nomi_visti.add(nome_serv)
+                    cpes = [c.text.strip() for c in serv_elem.findall("cpe") if c.text]
+                    cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), cpes[0] if cpes else "")
+                    cpe23, ha_versione = cpe22_to_23(cpe_scelto, versione)
+                    porta_num = int(port.attrib.get("portid"))
+                    if porta_num == 4070 and ("amazon" in vendor.lower() or "echo" in hostname.lower()) and "nagios" in nome_serv.lower():
+                        prodotto, versione, nome_serv = "Spotify Connect", "", "Spotify Connect (porta 4070)"
+                        cpe23, ha_versione = "", False
+                    m_ver = re.search(r"(\d+(?:\.\d+)+)", versione or nome_serv)
+                    versione_num = m_ver.group(1) if m_ver else ""
+                    servizi_trovati.append({
+                        "nome": nome_serv,
+                        "prodotto": prodotto,
+                        "versione_num": versione_num,
+                        "cpe": cpe23,
+                        "ha_versione": ha_versione,
+                    })
+
+        dispositivi.append({
+            "ip": ip,
+            "mac": mac,
+            "vendor": vendor,
+            "hostname": hostname,
+            "porte": porte_aperte,
+            "porte_udp": [],
+            "servizi": servizi_trovati,
+            "upnp": "",
+        })
+
+    ip_vivi = [d["ip"] for d in dispositivi if d["ip"] != "Sconosciuto"]
+    mappa_udp = scansiona_udp_mirata(ip_vivi)
+    for dev in dispositivi:
+        udp_info = mappa_udp.get(dev["ip"])
+        if udp_info:
+            dev["porte_udp"] = udp_info["porte_udp"]
+            nomi_esistenti = {s["nome"] for s in dev["servizi"]}
+            for su in udp_info["servizi"]:
+                if su["nome"] not in nomi_esistenti:
+                    dev["servizi"].append(su)
+                    nomi_esistenti.add(su["nome"])
+
+    print(f"[2/4] Arricchimento nomi (UPnP / NetBIOS / mDNS) su {len(dispositivi)} host...", flush=True)
+    mappa_upnp = scopri_ssdp_upnp(timeout=2.5, gateway_ip=gateway_ip)
+    for dev in dispositivi:
+        ip = dev["ip"]
+        if ip in mappa_upnp:
+            dev["upnp"] = mappa_upnp[ip]
+            m_lib = re.search(r"(?:Portable SDK for UPnP devices|libupnp)[/ ](\d+(?:\.\d+)+)", dev["upnp"], re.I)
+            if m_lib:
+                ver = m_lib.group(1)
+                dev["servizi"].append({"nome": f"libupnp {ver} (UPnP)", "prodotto": "libupnp", "versione_num": ver, "cpe": "", "ha_versione": False})
+            m_mini = re.search(r"MiniUPnPd[/ ](\d+(?:\.\d+)+)", dev["upnp"], re.I)
+            if m_mini:
+                ver = m_mini.group(1)
+                dev["servizi"].append({"nome": f"MiniUPnPd {ver} (UPnP)", "prodotto": "miniupnpd", "versione_num": ver, "cpe": "", "ha_versione": False})
+        if (dev["hostname"] == "Sconosciuto" or re.match(r"(?i)^host-\d+(\.|$)", dev["hostname"])) and ip != "Sconosciuto":
+            nome_nb = query_netbios_nome(ip)
+            if nome_nb:
+                dev["hostname"] = nome_nb
+            else:
+                nome_mdns = query_mdns_ptr(ip)
+                if nome_mdns:
+                    dev["hostname"] = nome_mdns
+
+    return dispositivi
+
+
+# ==========================================
+# 4. MOTORE DI CLASSIFICAZIONE V2 + VENDOR
+# ==========================================
+def analizza_dispositivo(dev, includi_dubbi=False, gateway_ip=""):
+    punteggi = {}
+    indizi_per_cat = {}
+
+    def aggiungi_punti(cat, punti, motivo):
+        punteggi[cat] = punteggi.get(cat, 0) + punti
+        indizi_per_cat.setdefault(cat, []).append(f"{motivo} (+{punti})")
+
+    oui = dev["mac"][:8].upper()
+    match_oui = oui in PRODUTTORI_NON_PC
+    if match_oui:
+        cat, motivo = PRODUTTORI_NON_PC[oui]
+        aggiungi_punti(cat, PESO_MAC, motivo)
+
+    serv_lower = " ".join(s["nome"].lower() for s in dev.get("servizi", []))
+    has_apple = any(k in serv_lower for k in ("airtunes", "airplay", "controlcenter"))
+
+    porte_non_pc_trovate = set()
+    for porta in dev["porte"]:
+        if porta in PORTE_NON_PC:
+            if porta == 5000 and has_apple and not includi_dubbi:
+                continue
+            porte_non_pc_trovate.add(porta)
+            cat, motivo = PORTE_NON_PC[porta]
+            aggiungi_punti(cat, PESO_PORTA, motivo)
+
+    match_hostname = False
+    for parola, cat in PAROLE_CHIAVE_HOSTNAME.items():
+        if parola in dev["hostname"].lower():
+            match_hostname = True
+            aggiungi_punti(cat, PESO_HOSTNAME, f"Hostname '{parola}'")
+
+    vendor_l = dev.get("vendor", "").lower()
+    upnp_l = dev.get("upnp", "").lower()
+
+    if gateway_ip and dev["ip"] == gateway_ip:
+        aggiungi_punti("Router / Gateway", PESO_MAC, "Gateway predefinito di rete")
+    elif not match_oui:
+        if any(v in vendor_l for v in VENDOR_RETE):
+            aggiungi_punti("Router / Apparato di rete", PESO_MAC, f"Vendor '{dev['vendor']}'")
+        elif any(v in vendor_l for v in VENDOR_CAM):
+            aggiungi_punti("Telecamera IP", PESO_MAC, f"Vendor '{dev['vendor']}'")
+        elif any(v in vendor_l for v in VENDOR_STAMPANTI):
+            aggiungi_punti("Stampante", PESO_MAC, f"Vendor '{dev['vendor']}'")
+        elif any(v in vendor_l for v in VENDOR_NAS):
+            aggiungi_punti("NAS / Storage", PESO_MAC, f"Vendor '{dev['vendor']}'")
+        elif any(v in vendor_l for v in VENDOR_IOT):
+            aggiungi_punti("Dispositivo IoT / Domotica", PESO_MAC, f"Vendor '{dev['vendor']}'")
+        elif any(v in vendor_l for v in VENDOR_AUDIO):
+            aggiungi_punti("Audio / Microfono Smart", PESO_MAC, f"Vendor '{dev['vendor']}'")
+        elif any(v in vendor_l for v in VENDOR_MEDIA) or any(
+            k in upnp_l for k in ("webos", "tizen", "bravia", "chromecast", "sonos", "playstation", "xbox", "dlna", "mediarenderer")
+        ):
+            aggiungi_punti("Smart TV / Media / Smart Home", PESO_PORTA, "Vendor/UPnP multimediale")
+
+    if not punteggi:
+        if is_mac_randomizzato(dev.get("mac", "")):
+            cat_v, score, indizi = "Smartphone / PC (MAC privato)", 0, []
+        else:
+            cat_v, score, indizi = "PC / Dispositivo standard", 0, []
+    else:
+        cat_v = max(punteggi, key=punteggi.get)
+        score = punteggi[cat_v]
+        indizi = indizi_per_cat.get(cat_v, [])
+
+    if (
+        not includi_dubbi
+        and is_mac_randomizzato(dev.get("mac", ""))
+        and porte_non_pc_trovate == {5000}
+        and not match_oui
+        and not match_hostname
+        and score <= PESO_PORTA
+    ):
+        cat_v, score, indizi = "Smartphone / PC (MAC privato)", 0, []
+
+    rischio_max = "Nessuno"
+    note_r = []
+    for porta in dev["porte"]:
+        if porta in PORTE_RISCHIO:
+            livello, desc = PORTE_RISCHIO[porta]
+            note_r.append(desc)
+            if ORDINE_RISCHIO[livello] > ORDINE_RISCHIO[rischio_max]:
+                rischio_max = livello
+
+    for porta in dev.get("porte_udp", []):
+        if porta in PORTE_UDP_RISCHIO:
+            livello, desc = PORTE_UDP_RISCHIO[porta]
+            note_r.append(desc)
+            if ORDINE_RISCHIO[livello] > ORDINE_RISCHIO[rischio_max]:
+                rischio_max = livello
+
+    return cat_v, score, rischio_max, indizi, note_r
+
+
+def valuta_rischio_complessivo(dev, cat, note_porte, cve_dev):
+    """Calcola l'indice di rischio composito (0-100) combinando porte, CVE/CVSS e contesto."""
+    punteggio_livello = {"Nessuno": 0, "Basso": 20, "Medio": 45, "Alto": 85}
+    livelli_porte = [PORTE_RISCHIO[p][0] for p in dev.get("porte", []) if p in PORTE_RISCHIO]
+    livelli_porte.extend(PORTE_UDP_RISCHIO[p][0] for p in dev.get("porte_udp", []) if p in PORTE_UDP_RISCHIO)
+    if not livelli_porte:
+        p_porte = 0
+    else:
+        max_liv = max(livelli_porte, key=lambda x: ORDINE_RISCHIO[x])
+        p_porte = min(100, punteggio_livello[max_liv] + 10 * (len(livelli_porte) - 1))
+
+    if not cve_dev:
+        p_cve, max_cvss, max_sev = 0, 0.0, ""
+        ha_kev, ha_edb = False, False
+    else:
+        best_cve = max(cve_dev, key=lambda c: float(c.get("CVSS", 0.0)))
+        max_cvss = float(best_cve.get("CVSS", 0.0))
+        max_sev = best_cve.get("Severità", "")
+        n_high = sum(1 for c in cve_dev if float(c.get("CVSS", 0.0)) >= 7.0)
+        bonus_multi = 5 * max(0, n_high - 1)
+        ha_kev = any(c.get("In_CISA_KEV") == "Sì" for c in cve_dev)
+        ha_edb = any(int(c.get("ExploitDB_Count", 0)) > 0 for c in cve_dev)
+        bonus_tc = (15 if ha_kev else 0) + (10 if ha_edb else 0)
+        p_cve = min(100, int(round(max_cvss * 10)) + bonus_multi + bonus_tc)
+
+    if cat in ("Router / Gateway", "Router / Apparato di rete", "NAS / Storage"):
+        p_contesto = 45
+    elif cat in ("PC / Dispositivo standard", "Smartphone / PC (MAC privato)"):
+        p_contesto = 15
+    else:
+        p_contesto = 30
+    if dev.get("upnp"):
+        p_contesto += 25
+    n_serv = len(dev.get("servizi", []))
+    if n_serv >= 2:
+        p_contesto += 15
+    elif n_serv == 1:
+        p_contesto += 10
+    p_contesto = min(100, p_contesto)
+
+    if p_porte == 0 and p_cve == 0:
+        return "Nessuno", 0, "0/100 (nessuna porta critica né CVE)", list(note_porte)
+
+    if p_cve > 0:
+        indice = int(round(0.50 * p_cve + 0.30 * p_porte + 0.20 * p_contesto))
+        if max_cvss >= 9.0:
+            indice = max(indice, 70)
+        elif max_cvss >= 7.0:
+            indice = max(indice, 40)
+        if ha_kev:
+            indice = max(indice, 80)
+        elif ha_edb:
+            indice = max(indice, 70 if max_cvss >= 7.0 else 50)
+    else:
+        indice = int(round(0.70 * p_porte + 0.30 * p_contesto))
+
+    if 21 in dev.get("porte", []) or 23 in dev.get("porte", []):
+        indice = max(indice, 70)
+
+    if indice >= 70:
+        livello = "Alto"
+    elif indice >= 40:
+        livello = "Medio"
+    elif indice >= 1:
+        livello = "Basso"
+    else:
+        livello = "Nessuno"
+
+    if p_cve > 0:
+        tag_tc = []
+        if ha_kev:
+            tag_tc.append("CISA KEV")
+        if ha_edb:
+            tag_tc.append("Exploit-DB")
+        extra_tc = f" [{'+'.join(tag_tc)}]" if tag_tc else ""
+        dettaglio = f"{indice}/100 (CVE {p_cve}{extra_tc}, Porte {p_porte}, Contesto {p_contesto})"
+    else:
+        dettaglio = f"{indice}/100 (Porte {p_porte}, Contesto {p_contesto}, CVE 0)"
+
+    note_finali = list(note_porte)
+    if cve_dev:
+        note_finali.append(f"{len(cve_dev)} CVE verificate (max CVSS {max_cvss:.1f} {max_sev})")
+    if ha_kev:
+        note_finali.append("Presente in CISA KEV (sfruttamento attivo noto)")
+    if ha_edb:
+        note_finali.append("Exploit pubblico disponibile su Exploit-DB")
+    if dev.get("upnp"):
+        note_finali.append("UPnP/SSDP attivo in rete locale")
+
+    return livello, indice, dettaglio, note_finali
+
+
+# ==========================================
+# 5. RICERCA CVE SU NIST NVD (ANTI-FALSI POSITIVI)
+# ==========================================
+def _estrai_cvss(cve):
+    metriche = cve.get("metrics", {})
+    if "cvssMetricV31" in metriche:
+        d = metriche["cvssMetricV31"][0]["cvssData"]
+        return d.get("baseScore", 0.0), d.get("baseSeverity", "N/D")
+    if "cvssMetricV30" in metriche:
+        d = metriche["cvssMetricV30"][0]["cvssData"]
+        return d.get("baseScore", 0.0), d.get("baseSeverity", "N/D")
+    if "cvssMetricV2" in metriche:
+        m2 = metriche["cvssMetricV2"][0]
+        return m2["cvssData"].get("baseScore", 0.0), m2.get("baseSeverity", "N/D")
+    return 0.0, "N/D"
+
+
+def _cve_valida_per_cpe(cve, cpe23):
+    if cve.get("vulnStatus") == "Rejected":
+        return False
+    for tag_obj in cve.get("cveTags", []):
+        if any(t in ("disputed", "unsupported-when-assigned") for t in tag_obj.get("tags", [])):
+            return False
+
+    parti = cpe23.split(":")
+    if len(parti) < 5:
+        return True
+    target_vp = f":{parti[3]}:{parti[4]}:"
+
+    for cfg in cve.get("configurations", []):
+        nodi = cfg.get("nodes", [])
+        if cfg.get("operator") == "AND":
+            if any("cpe:2.3:o:" in m.get("criteria", "") for n in nodi for m in n.get("cpeMatch", [])):
+                continue
+        for nodo in nodi:
+            for m in nodo.get("cpeMatch", []):
+                if not m.get("vulnerable"):
+                    continue
+                crit = m.get("criteria", "")
+                if target_vp not in crit:
+                    continue
+                crit_parts = crit.split(":")
+                crit_ver = crit_parts[5] if len(crit_parts) > 5 else "*"
+                ha_bound = any(k in m for k in ("versionStartIncluding", "versionStartExcluding", "versionEndIncluding", "versionEndExcluding"))
+                if crit_ver not in ("*", "-") or ha_bound:
+                    return True
+    return False
+
+
+def _cve_valida_per_keyword(cve, parola_chiave):
+    if cve.get("vulnStatus") == "Rejected":
+        return False
+    for tag_obj in cve.get("cveTags", []):
+        if "disputed" in tag_obj.get("tags", []):
+            return False
+    tokens = [t for t in re.split(r"[^a-z0-9]+", parola_chiave.lower()) if len(t) >= 4]
+    if not tokens:
+        return True
+    for cfg in cve.get("configurations", []):
+        for nodo in cfg.get("nodes", []):
+            for m in nodo.get("cpeMatch", []):
+                if m.get("vulnerable") and any(tok in m.get("criteria", "").lower() for tok in tokens):
+                    return True
+    return False
+
+
+def risolvi_cpe_nvd(prodotto, versione_num):
+    """Tenta di risolvere il CPE 2.3 ufficiale su NVD CPE API 2.0 per servizi con versione nota."""
+    if requests is None or not prodotto or not versione_num:
+        return ""
+    prod_clean = re.sub(r"\b(?:corp|inc|ltd|20\d\d)\b", "", prodotto, flags=re.I)
+    prod_clean = re.sub(r"[^A-Za-z0-9._/ -]+", " ", prod_clean)
+    prod_clean = " ".join(prod_clean.split())
+    if not prod_clean:
+        return ""
+    url = f"https://services.nvd.nist.gov/rest/json/cpes/2.0?keywordSearch={quote(f'{prod_clean} {versione_num}', safe='')}&resultsPerPage=10"
+    try:
+        r = requests.get(url, timeout=20)
+        if r.status_code != 200:
+            return ""
+        for item in r.json().get("products", []):
+            cpe_name = item.get("cpe", {}).get("cpeName", "")
+            parts = cpe_name.split(":")
+            if len(parts) > 5 and parts[5] == versione_num:
+                return cpe_name
+    except Exception:
+        pass
+    return ""
+
+
+def cerca_cve_nvd(serv, modalita, max_r=5):
+    if requests is None:
+        return []
+    base_url = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+
+    if modalita == "reale":
+        if not serv.get("cpe") or not serv.get("ha_versione"):
+            return []
+        url = f"{base_url}?cpeName={quote(serv['cpe'], safe=':*')}&isVulnerable&noRejected&resultsPerPage=50"
+        metodo = "CPE esatto"
+    else:
+        url = f"{base_url}?keywordSearch={quote(serv['nome'], safe='')}&noRejected&resultsPerPage=30"
+        metodo = "Keyword verificata"
+
+    try:
+        r = requests.get(url, timeout=25)
+        if r.status_code != 200:
+            return []
+        res = []
+        for item in r.json().get("vulnerabilities", []):
+            cve = item["cve"]
+            if modalita == "reale":
+                if not _cve_valida_per_cpe(cve, serv["cpe"]):
+                    continue
+            elif not _cve_valida_per_keyword(cve, serv["nome"]):
+                continue
+
+            desc = next((d["value"] for d in cve.get("descriptions", []) if d["lang"] == "en"), "N/D")
+            if len(desc) > 500:
+                desc = desc[:497].rsplit(" ", 1)[0] + "..."
+            patch_urls, advisory_urls = [], []
+            for ref in cve.get("references", []):
+                u = ref.get("url", "").strip()
+                tags = ref.get("tags", [])
+                if not u:
+                    continue
+                if "Patch" in tags and u not in patch_urls:
+                    patch_urls.append(u)
+                elif "Vendor Advisory" in tags and u not in advisory_urls:
+                    advisory_urls.append(u)
+            refs_scelti = (patch_urls + [u for u in advisory_urls if u not in patch_urls])[:2]
+            cvss, sev = _estrai_cvss(cve)
+            res.append({
+                "CVE": cve["id"],
+                "CVSS": float(cvss),
+                "Severità": sev,
+                "Metodo": metodo,
+                "Descrizione": desc,
+                "Patch_URL": " | ".join(refs_scelti),
+                "In_CISA_KEV": "No",
+                "CISA_Required_Action": "",
+                "ExploitDB_Disponibile": "No",
+                "ExploitDB_Count": 0,
+                "ExploitDB_ID": "",
+                "ExploitDB_Titolo": "",
+                "ExploitDB_URL": "",
+            })
+        res.sort(key=lambda x: (x["CVSS"], x["CVE"]), reverse=True)
+        return res[:max_r]
+    except Exception:
+        return []
+
+
+# ==========================================
+# 5B. THREAT CONTEXT (EXPLOIT-DB, CISA KEV, MITRE ATT&CK)
+# ==========================================
+def cerca_exploit_db(cve_id):
+    """Cerca exploit pubblici su Exploit-DB tramite searchsploit locale (se disponibile)."""
+    if not shutil.which("searchsploit"):
+        return {"disponibile": False, "count": 0, "exploits": []}
+    try:
+        proc = subprocess.run(
+            ["searchsploit", "--cve", cve_id, "--json"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return {"disponibile": True, "count": 0, "exploits": []}
+        data = json.loads(proc.stdout)
+        results = data.get("RESULTS_EXPLOIT", []) or []
+        exploits = []
+        for item in results[:5]:
+            edb_id = str(item.get("EDB-ID", "")).strip()
+            titolo = str(item.get("Title", "")).strip()
+            url = f"https://www.exploit-db.com/exploits/{edb_id}" if edb_id else ""
+            exploits.append({"edb_id": edb_id, "titolo": titolo, "url": url})
+        return {"disponibile": True, "count": len(results), "exploits": exploits}
+    except Exception:
+        return {"disponibile": True, "count": 0, "exploits": []}
+
+
+def carica_cisa_kev(cache_path=None, max_age_sec=86400):
+    """Scarica e mette in cache per 24h il feed ufficiale CISA KEV."""
+    if cache_path is None:
+        cache_path = os.path.join(os.path.expanduser("~"), ".cache", "cisa_kev.json")
+    url = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+    dati_json = None
+
+    if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path)) < max_age_sec:
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                dati_json = json.load(f)
+        except Exception:
+            dati_json = None
+
+    if dati_json is None and requests is not None:
+        try:
+            r = requests.get(url, headers={"User-Agent": "LANVulnscan/1.0"}, timeout=15)
+            if r.status_code == 200:
+                dati_json = r.json()
+                os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+                with open(cache_path, "w", encoding="utf-8") as f:
+                    json.dump(dati_json, f)
+        except Exception:
+            dati_json = None
+
+    if dati_json is None and os.path.exists(cache_path):
+        try:
+            with open(cache_path, "r", encoding="utf-8") as f:
+                dati_json = json.load(f)
+        except Exception:
+            dati_json = None
+
+    if not dati_json:
+        return {}
+    mappa = {}
+    for v in dati_json.get("vulnerabilities", []):
+        cid = str(v.get("cveID", "")).strip().upper()
+        if cid:
+            mappa[cid] = {
+                "requiredAction": str(v.get("requiredAction", "")).strip(),
+                "shortDescription": str(v.get("shortDescription", "")).strip(),
+                "dueDate": str(v.get("dueDate", "")).strip(),
+            }
+    return mappa
+
+
+def mappa_mitre_attack(dispositivo, cve_list):
+    """Mappa i segnali del dispositivo alle tecniche MITRE ATT&CK deduplicate (solo scenario d'attacco)."""
+    tecniche_map, ordine = {}, []
+
+    def aggiungi(tid, nome, segnale, scenario):
+        if tid not in tecniche_map:
+            tecniche_map[tid] = {"id": tid, "nome": nome, "segnali": [segnale], "scenario": scenario}
+            ordine.append(tid)
+        elif segnale not in tecniche_map[tid]["segnali"]:
+            tecniche_map[tid]["segnali"].append(segnale)
+
+    for c in cve_list:
+        testo = f"{c.get('Descrizione', '')} {c.get('ExploitDB_Titolo', '')}".lower()
+        if re.search(r"remote code|arbitrary code|buffer overflow|heap[- ]based|stack[- ]based|file write|arbitrary file|command injection|\brce\b|code execution", testo):
+            aggiungi(
+                "T1190 / T1210",
+                "Exploit Public-Facing / Remote Services",
+                c.get("CVE", "CVE"),
+                "Esecuzione di codice o scrittura di file sul dispositivo sfruttando il servizio vulnerabile dalla LAN, fino al controllo dell'apparato.",
+            )
+        elif re.search(r"denial of service|\bdos\b|crash|null pointer|dereference|infinite loop|resource exhaustion", testo):
+            aggiungi(
+                "T1499",
+                "Endpoint Denial of Service",
+                c.get("CVE", "CVE"),
+                "Invio di richieste malformate in LAN per mandare in crash o riavviare il dispositivo interrompendo rete o servizio senza credenziali.",
+            )
+
+    if "porte" in dispositivo and isinstance(dispositivo["porte"], list):
+        porte_set = {int(p) for p in dispositivo["porte"]}
+    else:
+        porte_set = {int(p.strip()) for p in str(dispositivo.get("Porte_Aperte", "")).split(",") if p.strip().isdigit()}
+
+    if 21 in porte_set or 23 in porte_set:
+        porte_chiaro = "/".join(str(p) for p in (21, 23) if p in porte_set)
+        aggiungi("T1040", "Network Sniffing", f"Porta {porte_chiaro} in chiaro", "Intercettazione in chiaro di credenziali e comandi sulla rete locale.")
+        aggiungi("T1078", "Valid Accounts", f"Porta {porte_chiaro} aperta", "Accesso legittimo tramite credenziali di default o intercettate senza bisogno di exploit.")
+
+    porte_rem = [str(p) for p in (22, 445, 3389) if p in porte_set]
+    if porte_rem:
+        ev_rem = f"Porta {porte_rem[0]}" if len(porte_rem) == 1 else f"Porte {', '.join(porte_rem)}"
+        aggiungi("T1021", "Remote Services", ev_rem, "Tentativi di accesso brute-force, riutilizzo credenziali o movimento laterale verso altri host della LAN.")
+
+    upnp_val = dispositivo.get("upnp") if "upnp" in dispositivo else dispositivo.get("UPnP", "")
+    if upnp_val:
+        aggiungi("T1046", "Network Service Discovery", "UPnP/SSDP", "Ricognizione passiva/attiva per mappare dispositivi, servizi e versioni firmware esatte in LAN prima di scegliere il bersaglio.")
+
+    if "porte_udp" in dispositivo and isinstance(dispositivo["porte_udp"], list):
+        udp_set = set(dispositivo["porte_udp"])
+    else:
+        udp_raw = dispositivo.get("Porte_UDP") or dispositivo.get("Porte_Aperte", "")
+        udp_set = {x.strip() for x in str(udp_raw).split(",") if "/udp" in x}
+    if "161/udp" in udp_set:
+        aggiungi("T1046", "Network Service Discovery", "161/udp (SNMP)", "Ricognizione passiva/attiva per mappare dispositivi, servizi e versioni firmware esatte in LAN prima di scegliere il bersaglio.")
+        aggiungi("T1082", "System Information Discovery", "161/udp (SNMP)", "Lettura via SNMP (es. community public) di interfacce, tabelle di routing, modello e versione firmware per pianificare attacchi mirati.")
+
+    return [{"id": tid, "nome": tecniche_map[tid]["nome"], "segnale": ", ".join(tecniche_map[tid]["segnali"]), "scenario": tecniche_map[tid]["scenario"]} for tid in ordine]
+
+
+# ==========================================
+# 6. EXPORT WORD (.DOCX) FORMATTATO A TABELLE
+# ==========================================
+def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita="simulazione", ip_esclusi=None, profilo_porte="veloce (13 porte mirate)"):
+    def clean(val):
+        s = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", str(val if val is not None else ""))
+        return xml_escape(s)
+
+    def p(testo="", bold=False, color="222222", size=21, space_before=0, space_after=90, border_bottom=False):
+        bdr = '<w:pBdr><w:bottom w:val="single" w:sz="6" w:space="4" w:color="1F4E78"/></w:pBdr>' if border_bottom else ""
+        b_xml = "<w:b/>" if bold else ""
+        r_pr = f'<w:rPr><w:rFonts w:ascii="Calibri" w:hAnsi="Calibri"/><w:color w:val="{color}"/><w:sz w:val="{size}"/><w:szCs w:val="{size}"/>{b_xml}</w:rPr>'
+        p_pr = f'<w:pPr><w:spacing w:before="{space_before}" w:after="{space_after}"/>{bdr}</w:pPr>'
+        return f'<w:p>{p_pr}<w:r>{r_pr}<w:t xml:space="preserve">{clean(testo)}</w:t></w:r></w:p>'
+
+    def tabella(headers, righe, col_widths=None, col_livello_idx=None):
+        colori = {
+            "Alto": ("FFC7CE", "9C0006"), "CRITICAL": ("FFC7CE", "9C0006"), "HIGH": ("FFC7CE", "9C0006"),
+            "Medio": ("FFEB9C", "9C6500"), "MEDIUM": ("FFEB9C", "9C6500"),
+            "Basso": ("C6EFCE", "006100"), "LOW": ("C6EFCE", "006100"),
+            "Nessuno": ("F2F2F2", "595959"),
+            "Sì": ("FFC7CE", "9C0006"),
+        }
+        grid = "".join(f'<w:gridCol w:w="{w}"/>' for w in (col_widths or [int(9600 / len(headers))] * len(headers)))
+        tbl_pr = (
+            '<w:tblPr><w:tblW w:w="5000" w:type="pct"/>'
+            '<w:tblBorders>'
+            '<w:top w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+            '<w:left w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+            '<w:bottom w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+            '<w:right w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+            '<w:insideH w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+            '<w:insideV w:val="single" w:sz="4" w:space="0" w:color="D9D9D9"/>'
+            '</w:tblBorders>'
+            '<w:tblCellMar><w:top w:w="80" w:type="dxa"/><w:left w:w="110" w:type="dxa"/>'
+            '<w:bottom w:w="80" w:type="dxa"/><w:right w:w="110" w:type="dxa"/></w:tblCellMar>'
+            '</w:tblPr>'
+        )
+        rows_xml = [
+            "<w:tr><w:trPr><w:tblHeader/></w:trPr>" + "".join(
+                f'<w:tc><w:tcPr><w:shd w:val="clear" w:color="auto" w:fill="1F4E78"/></w:tcPr>'
+                f'{p(h, bold=True, color="FFFFFF", size=20, space_after=40)}</w:tc>' for h in headers
+            ) + "</w:tr>"
+        ]
+        livello_cols = {col_livello_idx} if isinstance(col_livello_idx, int) else set(col_livello_idx or ())
+        for r in righe:
+            cells = []
+            for idx, val in enumerate(r):
+                s_val = str(val)
+                colore_key = "Sì" if s_val.startswith("Sì (") else s_val
+                for k in ("CRITICAL", "HIGH", "MEDIUM", "LOW"):
+                    if f"({k})" in s_val:
+                        colore_key = k
+                        break
+                if idx in livello_cols and colore_key in colori:
+                    bg, fg = colori[colore_key]
+                    shd = f'<w:shd w:val="clear" w:color="auto" w:fill="{bg}"/>'
+                    cp = p(s_val, bold=True, color=fg, size=19, space_after=40)
+                else:
+                    shd = ""
+                    cp = p(s_val, bold=(idx == 0 and len(headers) == 2), color="222222", size=19, space_after=40)
+                cells.append(f"<w:tc><w:tcPr>{shd}</w:tcPr>{cp}</w:tc>")
+            rows_xml.append(f"<w:tr>{''.join(cells)}</w:tr>")
+        return f"<w:tbl>{tbl_pr}<w:tblGrid>{grid}</w:tblGrid>{''.join(rows_xml)}</w:tbl>"
+
+    body = [
+        p("LANVulnscan — Report Sicurezza Rete & Vulnerabilità", bold=True, color="1F4E78", size=34, space_after=60),
+        p(f"Data: {datetime.now().strftime('%d/%m/%Y %H:%M')}   |   Modalità: {'Reale' if modalita == 'reale' else 'Simulazione'}   |   Rete: {rete_target or 'N/D'}   |   Porte: {profilo_porte}", color="595959", size=19, space_after=60),
+    ]
+    if ip_esclusi:
+        body.append(p(f"Nota: esclusa automaticamente la VM scanner ({', '.join(sorted(ip_esclusi))}).", color="595959", size=18, space_after=160))
+
+    rilevanti, silenziosi = [], []
+    for r in risultati:
+        ha_cve = any(c.get("IP") == r.get("IP") for c in risultati_cve)
+        e_std = r.get("Categoria") in ("PC / Dispositivo standard", "Smartphone / PC (MAC privato)")
+        ha_esposizione = bool(r.get("Porte_Aperte")) or bool(r.get("Servizi")) or r.get("Rischio") != "Nessuno" or ha_cve
+        if not e_std or ha_esposizione:
+            rilevanti.append(r)
+        else:
+            silenziosi.append(r)
+
+    n_dev = len(risultati)
+    n_alto = sum(1 for r in rilevanti if r.get("Rischio") == "Alto")
+    n_medio = sum(1 for r in rilevanti if r.get("Rischio") == "Medio")
+    n_basso = sum(1 for r in rilevanti if r.get("Rischio") == "Basso")
+    n_nessuno = sum(1 for r in rilevanti if r.get("Rischio") == "Nessuno")
+
+    body.append(p("1. Riepilogo in parole semplici", bold=True, color="1F4E78", size=26, space_before=100, space_after=100, border_bottom=True))
+    body.append(p(
+        f"Sono stati analizzati {n_dev} dispositivi in rete: {len(rilevanti)} rilevanti nel report "
+        f"({n_alto} a rischio Alto, {n_medio} Medio, {n_basso} Basso, {n_nessuno} Nessuno) "
+        f"e {len(risultati_cve)} vulnerabilità software (CVE) verificate.",
+        space_after=80,
+    ))
+    if silenziosi:
+        if rilevanti:
+            msg_sil = f"Inoltre sono stati rilevati altri {len(silenziosi)} PC/smartphone standard, nessuno con porte aperte o servizi in ascolto (omessi dal dettaglio)."
+        else:
+            msg_sil = f"Trovati {len(silenziosi)} PC/smartphone sulla rete, nessuno con porte aperte o servizi in ascolto."
+        body.append(p(msg_sil, color="595959", size=20, space_after=100))
+
+    if rilevanti:
+        pan_rows = []
+        for r in rilevanti:
+            c_ip = sum(1 for c in risultati_cve if c.get("IP") == r.get("IP"))
+            h_raw = r.get("Hostname", "")
+            v_raw = r.get("Vendor", "Sconosciuto")
+            if h_raw in ("", "Sconosciuto", None):
+                nome = v_raw
+            elif re.match(r"(?i)^host-\d+(\.|$)", str(h_raw)) and v_raw not in ("", "Sconosciuto", None):
+                v_clean = "MAC privato LAA" if v_raw == "MAC randomizzato (LAA)" else v_raw
+                nome = f"{str(h_raw).split('.')[0]} ({v_clean})"
+            else:
+                nome = h_raw
+            pan_rows.append([r.get("IP", ""), nome, r.get("Categoria", ""), r.get("Rischio", ""), r.get("Porte_Aperte", "-") or "-", str(c_ip)])
+        body.append(tabella(["IP", "Nome / Produttore", "Categoria", "Rischio", "Porte", "CVE"], pan_rows, [1600, 2400, 2200, 1200, 1300, 900], col_livello_idx=3))
+        body.append(p("", space_after=80))
+
+    body.append(p("2. Dettaglio dei dispositivi rilevanti", bold=True, color="1F4E78", size=26, space_before=140, space_after=100, border_bottom=True))
+    if not rilevanti:
+        body.append(p("Nessun dispositivo con porte aperte, servizi in ascolto o criticità da segnalare.", space_after=80))
+    for idx, r in enumerate(rilevanti, start=1):
+        ip = r.get("IP", "")
+        vendor = r.get("Vendor", "Sconosciuto")
+        hostname = r.get("Hostname", "Sconosciuto")
+        etichetta = hostname if hostname not in ("", "Sconosciuto", None) else vendor
+        etichetta_breve = etichetta.split(".")[0] if "." in etichetta and not re.match(r"^\d+\.", etichetta) else etichetta
+        body.append(p(f"Dispositivo #{idx} — {etichetta_breve} ({ip})", bold=True, color="2E75B6", size=24, space_before=140, space_after=80))
+
+        scheda = [
+            ["Indirizzo IP", ip],
+            ["Hostname / Nome rilevato", hostname],
+            ["Indirizzo MAC", r.get("MAC", "")],
+            ["Produttore (Vendor)", vendor],
+            ["Categoria", f"{r.get('Categoria', '')} (Score: {r.get('Score', '')})"],
+            ["Livello di rischio", r.get("Rischio", "")],
+        ]
+        if r.get("Dettaglio_Rischio"):
+            scheda.append(["Indice di rischio (0–100)", r["Dettaglio_Rischio"]])
+        scheda.extend([
+            ["Porte TCP aperte", r.get("Porte_TCP", r.get("Porte_Aperte")) or "Nessuna tra le porte controllate"],
+        ])
+        if r.get("Porte_UDP"):
+            scheda.append(["Porte UDP aperte", r["Porte_UDP"]])
+        scheda.extend([
+            ["Servizi software rilevati", r.get("Servizi") or "Nessuno rilevato"],
+        ])
+        if r.get("UPnP"):
+            scheda.append(["Dettagli UPnP / SSDP", r["UPnP"]])
+        if r.get("Indizi"):
+            scheda.append(["Indizi classificazione", r["Indizi"]])
+        body.append(tabella(["Campo", "Dettaglio"], scheda, [3000, 6600], col_livello_idx=1))
+
+        porte_str = str(r.get("Porte_Aperte", ""))
+        serv_str = str(r.get("Servizi", ""))
+        spiegazioni = []
+        if "21" in porte_str.split(", "):
+            spiegazioni.append("• FTP (porta 21) aperto: trasferisce file e credenziali senza cifratura.")
+        if "23" in porte_str.split(", "):
+            spiegazioni.append("• Telnet (porta 23) aperto: accesso remoto non cifrato che espone password e comandi in chiaro.")
+        if "445" in porte_str.split(", "):
+            spiegazioni.append("• SMB (porta 445) esposto: condivisione file di rete (Windows/NAS) accessibile in LAN.")
+        if "3389" in porte_str.split(", "):
+            spiegazioni.append("• RDP (porta 3389) esposto: Desktop Remoto attivo sul dispositivo.")
+        if "554" in porte_str.split(", "):
+            spiegazioni.append("• RTSP (porta 554): flusso video tipico di telecamere IP, spesso non cifrato.")
+        if "5000" in porte_str.split(", "):
+            spiegazioni.append("• Porta 5000 esposta: pannello web tipico di NAS o servizio HTTP locale.")
+        if "80" in porte_str.split(", "):
+            spiegazioni.append("• Pannello web HTTP (porta 80) non cifrato.")
+        if "22" in porte_str.split(", "):
+            spiegazioni.append("• SSH (porta 22) esposto: accesso remoto cifrato da terminale attivo in LAN.")
+        if "4070" in porte_str.split(", "):
+            spiegazioni.append("• Porta 4070 (Spotify Connect / Smart Speaker): porta di controllo tipica degli speaker smart come Amazon Echo.")
+        if "5900" in porte_str.split(", "):
+            spiegazioni.append("• VNC (porta 5900) aperto: accesso desktop remoto spesso non cifrato.")
+        if "6379" in porte_str.split(", "):
+            spiegazioni.append("• Redis (porta 6379) esposto: database in-memory accessibile in rete locale.")
+        if "1883" in porte_str.split(", "):
+            spiegazioni.append("• MQTT (porta 1883) esposto: broker IoT di messaggistica non cifrato.")
+        if "3306" in porte_str.split(", ") or "5432" in porte_str.split(", "):
+            spiegazioni.append("• Database (MySQL 3306 / PostgreSQL 5432) esposto in rete locale.")
+        if "8080" in porte_str.split(", ") or "8000" in porte_str.split(", "):
+            spiegazioni.append("• Servizio web HTTP alternativo (8080 / 8000) non cifrato.")
+        porte_udp_set = {x.strip() for x in str(r.get("Porte_UDP") or r.get("Porte_Aperte", "")).split(",") if "/udp" in x}
+        if "161/udp" in porte_udp_set:
+            spiegazioni.append("• SNMP (161/udp) esposto: può rivelare informazioni dettagliate su configurazione e stato dell'apparato se usa community di default (es. public).")
+        if "53/udp" in porte_udp_set:
+            spiegazioni.append("• DNS (53/udp) attivo: servizio di risoluzione nomi locale (informativo, tipico di router/gateway o server DNS).")
+        if "123/udp" in porte_udp_set:
+            spiegazioni.append("• NTP (123/udp) attivo: servizio di sincronizzazione oraria di rete (informativo, tipico di router/server locali).")
+        if "OpenSSH" in serv_str:
+            spiegazioni.append(f"• OpenSSH integrato: servizio di accesso amministrativo da terminale (porta 22) in esecuzione su {ip}.")
+        if "cherrypy" in serv_str.lower() or "wsgiserver" in serv_str.lower():
+            spiegazioni.append("• CherryPy wsgiserver: piccolo server web Python integrato nel firmware dell'apparato (non un Raspberry Pi né un PC; senza versione nota la ricerca CVE è saltata).")
+        if any(v in vendor.lower() for v in VENDOR_RETE):
+            spiegazioni.append(f"• Apparato di rete ({vendor}): dal MAC si riconosce il produttore (switch/router/AP), non il modello esatto.")
+
+        cve_dev = [c for c in risultati_cve if c.get("IP") == ip]
+        if cve_dev:
+            max_cvss_dev = max(float(c.get("CVSS", 0.0)) for c in cve_dev)
+            if max_cvss_dev >= 7.0:
+                spiegazioni.append(f"• Vulnerabilità CVE critiche/alte ({len(cve_dev)} CVE, CVSS max {max_cvss_dev:.1f}): incidono direttamente sul livello di rischio complessivo.")
+            else:
+                spiegazioni.append(f"• Vulnerabilità CVE moderate/basse ({len(cve_dev)} CVE, CVSS max {max_cvss_dev:.1f}): contribuiscono all'indice di rischio complessivo.")
+        if r.get("UPnP"):
+            spiegazioni.append("• UPnP/SSDP attivo: il dispositivo annuncia i propri servizi in rete locale (può aumentare la superficie esposta se il firmware non è aggiornato).")
+
+        if spiegazioni:
+            body.append(p("Cosa significano questi risultati (in parole semplici):", bold=True, color="1F4E78", size=21, space_before=110, space_after=50))
+            for s in spiegazioni:
+                body.append(p(s, space_after=40))
+
+        body.append(p(f"Vulnerabilità software (CVE) di questo dispositivo ({ip}):", bold=True, color="1F4E78", size=21, space_before=100, space_after=50))
+        if cve_dev:
+            cve_rows = []
+            for c in cve_dev:
+                if c.get("ExploitDB_Disponibile") == "No":
+                    edb_str = "N/D"
+                elif int(c.get("ExploitDB_Count", 0)) > 0:
+                    edb_id = c.get("ExploitDB_ID") or (c.get("ExploitDB_URL", "").rstrip("/").split("/")[-1] if c.get("ExploitDB_URL") else "")
+                    edb_str = f"Sì ({c['ExploitDB_Count']}) - EDB-{edb_id}" if edb_id else f"Sì ({c['ExploitDB_Count']})"
+                else:
+                    edb_str = "No"
+                cve_rows.append([c.get("Servizio", ""), c.get("CVE", ""), f"{c.get('CVSS', '')} ({c.get('Severità', '')})", edb_str, c.get("In_CISA_KEV", "No"), c.get("Descrizione", "")])
+            body.append(tabella(["Servizio", "Codice CVE", "CVSS / Gravità", "Exploit-DB", "CISA KEV", "Descrizione"], cve_rows, [1250, 1400, 1200, 1300, 800, 3650], col_livello_idx=(2, 3, 4)))
+        else:
+            body.append(p("Nessuna vulnerabilità CVE verificata per i servizi con versione nota su questo dispositivo.", space_after=50))
+
+        azioni = []
+        if "21" in porte_str.split(", "):
+            azioni.append("Disattivare FTP (21) e usare SFTP/HTTPS.")
+        if "23" in porte_str.split(", "):
+            azioni.append("Disattivare Telnet (23) e usare esclusivamente SSH.")
+        if "445" in porte_str.split(", "):
+            azioni.append("Limitare l'accesso SMB (445) agli host autorizzati e verificare le condivisioni.")
+        if "3389" in porte_str.split(", "):
+            azioni.append("Proteggere RDP (3389) con firewall/VPN o disabilitarlo se non necessario.")
+        if "80" in porte_str.split(", ") and "443" in porte_str.split(", "):
+            azioni.append("Se supportato dal firmware, disabilitare HTTP (80) o forzare HTTPS (443); altrimenti verificare che l'accesso sia limitato alla sola rete locale.")
+        elif "80" in porte_str.split(", "):
+            azioni.append("Abilitare HTTPS per il pannello web di amministrazione.")
+        if "5900" in porte_str.split(", "):
+            azioni.append("Disabilitare VNC (5900) o proteggerlo tramite tunnel SSH/VPN.")
+        if "6379" in porte_str.split(", ") or "3306" in porte_str.split(", ") or "5432" in porte_str.split(", "):
+            azioni.append("Limitare l'accesso ai database (Redis/MySQL/PostgreSQL) al solo localhost o host autorizzati.")
+        if "1883" in porte_str.split(", "):
+            azioni.append("Abilitare autenticazione e TLS (porta 8883) sul broker MQTT.")
+        if "161/udp" in porte_udp_set:
+            azioni.append("Disabilitare SNMP se non necessario o migrare a SNMPv3 con autenticazione e accesso limitato alla sola rete di gestione.")
+        if cve_dev:
+            cisa_azioni = [f"CISA KEV ({c['CVE']}): {c['CISA_Required_Action']}" for c in cve_dev if c.get("CISA_Required_Action")]
+            serv_azioni = []
+            serv_l = serv_str.lower()
+            if any(k in serv_l for k in ("libupnp", "miniupnpd", "upnp")):
+                serv_azioni.append("Disabilitare UPnP/SSDP se non necessario e aggiornare il firmware del dispositivo.")
+            if any(k in serv_l for k in ("ssh", "openssh", "ipsshd")):
+                serv_azioni.append("Limitare l'accesso SSH alla sola VLAN/host di gestione e aggiornare il demone SSH.")
+            if any(k in serv_l for k in ("smb", "samba")):
+                serv_azioni.append("Disabilitare SMBv1, limitare SMB (445) agli host autorizzati e applicare gli aggiornamenti.")
+            if any(k in serv_l for k in ("http", "apache", "nginx", "cherrypy", "zte web")):
+                serv_azioni.append("Limitare il pannello web alla sola LAN amministrativa e applicare le patch del server web/firmware.")
+            if not cisa_azioni and not serv_azioni:
+                azioni.append("Verificare con l'amministratore gli aggiornamenti firmware/software per le CVE elencate.")
+            azioni.extend(cisa_azioni)
+            azioni.extend(serv_azioni)
+            for c in cve_dev:
+                if c.get("Patch_URL"):
+                    azioni.append(f"Patch / Advisory ({c['CVE']}): {c['Patch_URL']}")
+        if azioni:
+            body.append(p("Azioni consigliate:", bold=True, color="1F4E78", size=21, space_before=100, space_after=50))
+            for az in azioni:
+                body.append(p(f"• {az}", space_after=40))
+
+    body.append(p("3. Prospettiva dell'attaccante — MITRE ATT&CK", bold=True, color="1F4E78", size=26, space_before=140, space_after=80, border_bottom=True))
+    body.append(p("Sintesi di come un attaccante già presente in LAN potrebbe sfruttare o combinare i segnali rilevati (le azioni di mitigazione sono già riportate per ciascun dispositivo nella Sezione 2).", color="595959", size=19, space_after=80))
+
+    mitre_rows, visti_mitre = [], set()
+    for r in rilevanti:
+        ip_r = r.get("IP", "")
+        h_r = r.get("Hostname", "")
+        v_r = r.get("Vendor", "Sconosciuto")
+        lbl_base = h_r.split(".")[0] if h_r not in ("", "Sconosciuto", None) else v_r
+        dev_lbl = f"{lbl_base} ({ip_r})"
+        c_r = [c for c in risultati_cve if c.get("IP") == ip_r]
+        for t in mappa_mitre_attack(r, c_r):
+            chiave = (ip_r, t["id"])
+            if chiave in visti_mitre:
+                continue
+            visti_mitre.add(chiave)
+            mitre_rows.append([dev_lbl, f"{t['id']} ({t['nome']})", t["segnale"], t["scenario"]])
+    if mitre_rows:
+        body.append(tabella(
+            ["Dispositivo", "Tecnica MITRE", "Evidenza", "Cosa può fare un attaccante"],
+            mitre_rows,
+            [1550, 2250, 1850, 3950],
+        ))
+        body.append(p("", space_after=60))
+    else:
+        body.append(p("Nessuna tecnica MITRE ATT&CK rilevata sulla rete analizzata.", space_after=60))
+
+    body.append(p("4. Guida rapida alla lettura e limiti del controllo", bold=True, color="1F4E78", size=26, space_before=140, space_after=80, border_bottom=True))
+    body.append(p("• Livelli di rischio (Alto / Medio / Basso / Nessuno): calcolati tramite Indice di Rischio Composito (0–100) che combina porte/protocolli esposti, CVE/CVSS verificate (con escalation per CISA KEV / Exploit-DB) e ruolo/UPnP/servizi del dispositivo.", space_after=40))
+    body.append(p("• Threat Context (Exploit-DB / CISA KEV / MITRE ATT&CK): searchsploit verifica exploit pubblici solo se installato localmente; CISA KEV usa cache locale aggiornata ogni 24h; la mappatura MITRE è difensiva e basata su regole.", space_after=40))
+    body.append(p("• CVE e punteggio CVSS (0–10): vulnerabilità software note; valori >= 7.0 sono High/Critical e vanno verificati con l'amministratore per eventuali patch del produttore.", space_after=40))
+    body.append(p("• MAC privati e nomi mancanti: smartphone e PC moderni usano MAC randomizzati LAA; i nomi vengono risolti dove possibile via DNS, NetBIOS, mDNS e UPnP.", space_after=40))
+
+    doc_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f'<w:body>{"".join(body)}'
+        '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/><w:pgMar w:top="1134" w:right="1134" w:bottom="1134" w:left="1134"/></w:sectPr>'
+        '</w:body></w:document>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>'
+        '</Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+        '</Relationships>'
+    )
+    with zipfile.ZipFile(percorso_docx, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", content_types)
+        z.writestr("_rels/.rels", rels)
+        z.writestr("word/document.xml", doc_xml)
+
+
+# ==========================================
+# 7. FLUSSO PRINCIPALE (CLI)
+# ==========================================
+def main():
+    p = argparse.ArgumentParser(description="Scanner di rete IoT/PC con discovery locale, CVE NVD e report Word.")
+    p.add_argument("--modalita", choices=["simulazione", "reale"], default="simulazione")
+    p.add_argument("--rete", default="", help="Sottorete o IP target (vuoto = auto-rilevamento)")
+    p.add_argument("--porte", default="veloce", help="Profilo porte: veloce (13 mirate), top100, top1000, tutte (-p-) oppure lista/range es. 22,80,8080")
+    p.add_argument("--cve", action="store_true", help="Attiva -sV e ricerca CVE su NVD")
+    p.add_argument("--max-cve", type=int, default=5)
+    p.add_argument("--solo-non-pc", action="store_true", help="Esclude PC e smartphone standard")
+    p.add_argument("--includi-dubbi", action="store_true", help="Include dispositivi dubbi (MAC LAA + porta 5000)")
+    p.add_argument("--includi-me", action="store_true", help="Include anche l'IP locale della VM scanner")
+    p.add_argument("--out", default="", help="Percorso CSV dispositivi (opzionale)")
+    p.add_argument("--out-cve", default="", help="Percorso CSV CVE (opzionale)")
+    p.add_argument("--out-docx", default="", help="Percorso report Word .docx")
+    args = p.parse_args()
+
+    try:
+        _, desc_porte = costruisci_argomenti_porte(args.porte)
+    except ValueError as e:
+        print(f"Errore: {e}")
+        sys.exit(1)
+
+    sottoreti_auto, ip_locali, gateway_ip = rileva_info_rete_locale() if args.modalita == "reale" else ([], set(), "")
+    retes = args.rete.replace(",", " ").split() if args.rete else (sottoreti_auto or ["192.168.1.0/24"])
+    if args.modalita == "reale" and not args.rete:
+        print(f"[*] Sottoreti rilevate automaticamente: {', '.join(retes)}", flush=True)
+
+    devs, cves, ip_esclusi = [], [], []
+    cisa_kev = carica_cisa_kev() if args.cve else {}
+    cache_edb = {}
+    for r in retes:
+        for d in scansiona_rete(r, args.modalita, args.cve, profilo_porte=args.porte, gateway_ip=gateway_ip):
+            if args.modalita == "reale" and not args.includi_me and d["ip"] in ip_locali:
+                ip_esclusi.append(d["ip"])
+                print(f"[*] Escluso IP locale della VM scanner: {d['ip']}", flush=True)
+                continue
+            cat, score, risk, ind, not_r = analizza_dispositivo(d, args.includi_dubbi, gateway_ip=gateway_ip)
+            if args.solo_non_pc and cat in ("PC / Dispositivo standard", "Smartphone / PC (MAC privato)"):
+                continue
+            cve_dev = []
+            if args.cve and d["servizi"]:
+                for s in d["servizi"]:
+                    if args.modalita == "reale" and not (s.get("cpe") and s.get("ha_versione")):
+                        if s.get("versione_num") and s.get("prodotto"):
+                            print(f"[3/4] {d['ip']} -> '{s['nome']}': risolvo CPE ufficiale su NVD...", flush=True)
+                            cpe_risolto = risolvi_cpe_nvd(s["prodotto"], s["versione_num"])
+                            time.sleep(6)
+                            if cpe_risolto:
+                                s["cpe"], s["ha_versione"] = cpe_risolto, True
+                            else:
+                                print(f"[3/4] {d['ip']} -> '{s['nome']}': nessun CPE ufficiale su NVD, saltato (anti-falsi positivi).", flush=True)
+                                continue
+                        else:
+                            print(f"[3/4] {d['ip']} -> '{s['nome']}': senza versione/CPE, lookup NVD saltato.", flush=True)
+                            continue
+                    print(f"[3/4] {d['ip']} -> Ricerca CVE NVD per '{s['nome']}'...", flush=True)
+                    for c in cerca_cve_nvd(s, args.modalita, args.max_cve):
+                        cid = c["CVE"].upper()
+                        if cid in cisa_kev:
+                            c["In_CISA_KEV"] = "Sì"
+                            c["CISA_Required_Action"] = cisa_kev[cid].get("requiredAction", "")
+                        if cid not in cache_edb:
+                            cache_edb[cid] = cerca_exploit_db(cid)
+                        edb = cache_edb[cid]
+                        c["ExploitDB_Disponibile"] = "Sì" if edb["disponibile"] else "No"
+                        c["ExploitDB_Count"] = edb["count"]
+                        if edb["exploits"]:
+                            c["ExploitDB_ID"] = edb["exploits"][0]["edb_id"]
+                            c["ExploitDB_Titolo"] = edb["exploits"][0]["titolo"]
+                            c["ExploitDB_URL"] = edb["exploits"][0]["url"]
+                        c["IP"], c["Hostname"], c["Servizio"] = d["ip"], d["hostname"], s["nome"]
+                        cves.append(c)
+                        cve_dev.append(c)
+                    time.sleep(6)
+
+            risk_fin, indice_r, dett_r, note_fin = valuta_rischio_complessivo(d, cat, not_r, cve_dev)
+            porte_tcp_str = ", ".join(str(x) for x in d["porte"])
+            porte_udp_str = ", ".join(d.get("porte_udp", []))
+            riga = {
+                "IP": d["ip"],
+                "Hostname": d["hostname"],
+                "MAC": d["mac"],
+                "Vendor": d["vendor"],
+                "Categoria": cat,
+                "Score": score,
+                "Rischio": risk_fin,
+                "Indice_Rischio": indice_r,
+                "Dettaglio_Rischio": dett_r,
+                "Porte_Aperte": ", ".join(x for x in (porte_tcp_str, porte_udp_str) if x),
+                "Porte_TCP": porte_tcp_str,
+                "Porte_UDP": porte_udp_str,
+                "Servizi": ", ".join(s["nome"] for s in d["servizi"]),
+                "UPnP": d.get("upnp", ""),
+                "Indizi": ", ".join(ind),
+                "Note_Rischio": "; ".join(note_fin) if note_fin else "Nessuna criticità evidente",
+            }
+            devs.append(riga)
+
+    def ip_key(ip_str):
+        try:
+            return tuple(int(x) for x in ip_str.split("."))
+        except ValueError:
+            return (999, 999, 999, 999)
+
+    devs.sort(key=lambda x: (-ORDINE_RISCHIO.get(x["Rischio"], 0), -int(x.get("Indice_Rischio", 0)), -int(x["Score"]), ip_key(x["IP"])))
+    cves.sort(key=lambda x: (ip_key(x["IP"]), -float(x["CVSS"]), x["CVE"]))
+
+    if args.out and devs:
+        with open(args.out, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=devs[0].keys())
+            w.writeheader()
+            w.writerows(devs)
+    if args.out_cve and cves:
+        with open(args.out_cve, "w", newline="", encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=cves[0].keys())
+            w.writeheader()
+            w.writerows(cves)
+
+    docx = args.out_docx or f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
+    if devs:
+        print(f"[4/4] Generazione report Word: {docx}...", flush=True)
+        salva_word(docx, devs, cves, ", ".join(retes), args.modalita, ip_esclusi=ip_esclusi, profilo_porte=desc_porte)
+    print(f"Completato. DOCX salvato in {docx}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

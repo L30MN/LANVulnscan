@@ -1,0 +1,52 @@
+# LANVulnscan — IoT & Network Scanner
+
+Python LAN scanner for identifying IoT devices, network equipment, PCs, and smartphones, evaluating exposure through a **0–100 Composite Risk Index**, looking up **verified CVEs on NIST NVD API 2.0**, and generating a formatted **Word (`.docx`) report** with zero external dependencies beyond `requests` and `nmap`.
+
+> **Responsible Use:** run this tool **only** on networks you own or have explicit authorization to test.
+
+---
+
+## Language Note
+
+For my own personal/school workflow, the CLI flags, terminal messages, and generated Word (`.docx`) report inside `lanvulnscan.py` are currently written in **Italian**. Because the entire scanner is a single self-contained Python script, adapting its labels and output strings to English (or any other language) takes just a few minutes.
+
+---
+
+## Key Features
+
+- **`nmap` XML Scan + Local Discovery**: collects IP, MAC (including randomized LAA MAC detection), `Vendor`, hostname, open TCP ports, and services; supports configurable port profiles (`--porte veloce|top100|top1000|tutte` or custom port lists); when running as root (`sudo`), automatically runs a targeted UDP scan (`53,123,161/udp` strictly `open` only) on live hosts; enriches hostnames and service versions via **UPnP/SSDP**, **NetBIOS**, and **mDNS**.
+- **V2 Weighted Classification + Anti-False-Positive Filters**: distinguishes routers/gateways, network gear, IP cameras, printers, NAS, smart speakers, IoT/home-automation devices, and standard PCs/smartphones.
+- **0–100 Composite Risk Index**: combines exposed ports/protocols, verified **CVE/CVSS** severity, and device context (role, active UPnP, exposed service count) into `Alto` (High), `Medio` (Medium), `Basso` (Low), and `Nessuno` (None).
+- **Verified NIST NVD CVE Lookup (Zero False Positives)**: queries NVD API 2.0 using exact `cpeName` only (from `nmap -sV` or automatically resolved via NVD CPE API 2.0 for versioned services such as `libupnp`), filtering out `Rejected` / `disputed` entries and extracting official `Patch` / `Vendor Advisory` links.
+- **Threat Context (Exploit-DB, CISA KEV & MITRE ATT&CK)**: checks local `searchsploit` (when available on Kali, graceful fallback elsewhere), cross-references the **CISA KEV** catalog (24h local cache + `requiredAction`), maps findings to defensive **MITRE ATT&CK** techniques, and escalates the 0–100 risk score accordingly.
+- **Zero-Dependency Word (`.docx`) Report**: built in pure Python (`zipfile` + OOXML), featuring an executive summary, per-device cards for relevant hosts, a single-line summary for silent PCs/smartphones, CVE tables, and remediation recommendations.
+
+---
+
+## Repository Structure
+
+- `lanvulnscan.py`: main CLI scanner (runs on Linux/Kali, Windows, and Google Colab).
+- `run_scan.ps1`: PowerShell launcher to run scans from Windows inside a VirtualBox Kali VM over SSH (via Bitwarden SSH Agent) and download only the resulting `.docx` report.
+- `RUNBOOK.md`: full operational guide (prerequisites, SSH key-only security checklist and optional `ufw` hardening, ready-to-use commands, and result interpretation).
+
+---
+
+## Quick Start
+
+### 1. Simulation Mode (no network required)
+```bash
+python3 lanvulnscan.py --modalita simulazione --out-docx sim_report.docx
+```
+
+### 2. Real LAN Scan from Linux / Kali
+```bash
+sudo python3 lanvulnscan.py --modalita reale --cve --out-docx lan_report.docx
+```
+
+### 3. From Windows to a Kali VM (`run_scan.ps1`)
+```powershell
+.\run_scan.ps1 -Modalita reale -Sudo -Cve
+.\run_scan.ps1 -Modalita reale -Sudo -Cve -Porte top100
+```
+
+See [`RUNBOOK.md`](RUNBOOK.md) for all CLI flags, security hardening steps, and known limitations.
