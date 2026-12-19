@@ -47,8 +47,10 @@ sudo python3 lanvulnscan.py --modalita reale --cve --out-docx lan_report.docx
 
 ### 3. From Windows to a Kali VM (`run_scan.ps1`)
 ```powershell
-.\run_scan.ps1 -Modalita reale -Sudo -Cve
-.\run_scan.ps1 -Modalita reale -Sudo -Cve -Porte top100
+.\run_scan.ps1
+.\run_scan.ps1 -Porte top1000
+.\run_scan.ps1 -Rete 192.168.1.1 -Porte tutte
+.\run_scan.ps1 -Modalita simulazione
 ```
 *(You can save your VM username/name in a local gitignored `run_scan.local.json` file so you don't need to pass `-VmUser` every time.)*
 

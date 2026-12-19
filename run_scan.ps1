@@ -1,15 +1,15 @@
 param(
     [ValidateSet("simulazione", "reale")]
-    [string]$Modalita = "simulazione",
+    [string]$Modalita = "reale",
     [string]$Rete = "",
     [ValidateScript({ $_ -in @("veloce", "top100", "top1000", "tutte") -or $_ -match '^[0-9]+([,-][0-9]+)*$' })]
-    [string]$Porte = "veloce",
-    [switch]$Cve,
+    [string]$Porte = "top100",
+    [switch]$Cve = $true,
     [int]$MaxCve = 5,
     [switch]$SoloNonPc,
     [switch]$IncludiDubbi,
     [switch]$IncludiMe,
-    [switch]$Sudo,
+    [switch]$Sudo = $true,
     [switch]$SalvaCsv,
     [string]$VmName = "VM Kali",
     [string]$VmUser = "",
@@ -89,7 +89,11 @@ if ($SalvaCsv) {
     $pyArgs += @("--out", $remoteCsv, "--out-cve", $remoteCveCsv)
 }
 
-$runner = if ($Sudo) { "sudo python3" } else { "python3" }
+$useSudo = [bool]$Sudo
+if ($Modalita -eq "simulazione" -and -not $PSBoundParameters.ContainsKey("Sudo")) {
+    $useSudo = $false
+}
+$runner = if ($useSudo) { "sudo python3" } else { "python3" }
 $remoteCmd = "mkdir -p $remoteDir && $runner " + ($pyArgs -join " ")
 
 # 4. Esegui scansione sulla VM via SSH interattivo (-t per eventuale password sudo)

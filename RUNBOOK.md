@@ -108,21 +108,18 @@ Runs the scanner inside your VirtualBox Kali VM over SSH and downloads **only th
 ```powershell
 cd path\to\LANVulnscan
 
-# 1. Quick simulation test (verifies SSH + generates DOCX)
+# 1. Full real scan (default: reale + sudo + CVE + top100)
+.\run_scan.ps1
+
+# 2. Extended port scan (top 1000 / all ports on a single IP)
+.\run_scan.ps1 -Porte top1000
+.\run_scan.ps1 -Rete 192.168.1.1 -Porte tutte
+
+# 3. Quick simulation test (verifies SSH + generates DOCX without sudo)
 .\run_scan.ps1 -Modalita simulazione
 
-# 2. Automatic real LAN scan with sudo (MACs + subnet auto-detection)
-.\run_scan.ps1 -Modalita reale -Sudo
-
-# 3. Full real scan with NIST NVD CVE lookup
-.\run_scan.ps1 -Modalita reale -Sudo -Cve
-
-# 4. Extended port scan (top 100 / top 1000 / all ports on a single IP)
-.\run_scan.ps1 -Modalita reale -Sudo -Cve -Porte top100
-.\run_scan.ps1 -Modalita reale -Sudo -Cve -Rete 192.168.1.1 -Porte tutte
-
-# 5. Manual subnet override + non-PC only + CSV export
-.\run_scan.ps1 -Modalita reale -Sudo -Cve -Rete 10.0.4.0/24 -SoloNonPc -SalvaCsv
+# 4. Manual subnet override + non-PC only + CSV export
+.\run_scan.ps1 -Rete 10.0.4.0/24 -SoloNonPc -SalvaCsv
 ```
 *(If PowerShell blocks local scripts, prepend `powershell -ExecutionPolicy Bypass -File`.)*
 
