@@ -138,6 +138,35 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             self.assertTrue(ris2["from_cache"])
             self.assertEqual(fake_req.get.call_count, 1)
 
+    def test_nvd_api_key_file_fallback_and_env_priority(self):
+        with tempfile.TemporaryDirectory() as td:
+            key_file = os.path.join(td, "nvd_api_key")
+            with open(key_file, "w", encoding="utf-8") as f:
+                f.write("# commento\n\n  file-secret-key  \n")
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NVD_API_KEY", None)
+                self.assertEqual(lvs.carica_nvd_api_key(key_paths=[key_file]), "file-secret-key")
+
+            with mock.patch.dict(os.environ, {"NVD_API_KEY": "env-secret-key"}):
+                self.assertEqual(lvs.carica_nvd_api_key(key_paths=[key_file]), "env-secret-key")
+
+            cache_path = os.path.join(td, "nvd_cache.json")
+            captured_headers = []
+
+            def _fake_get(url, headers=None, timeout=None):
+                captured_headers.append(dict(headers or {}))
+                return _make_response(status_code=200, json_data={"vulnerabilities": []})
+
+            fake_req = _make_fake_requests(_fake_get)
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                 mock.patch.object(lvs, "carica_nvd_api_key", return_value="file-secret-key"), \
+                 mock.patch.object(lvs, "requests", fake_req):
+                os.environ.pop("NVD_API_KEY", None)
+                ris = lvs._richiesta_nvd_json("https://services.nvd.nist.gov/rest/json/cves/2.0?test=filekey", cache_path=cache_path)
+            self.assertEqual(ris["stato"], "OK")
+            self.assertEqual(captured_headers[0].get("apiKey"), "file-secret-key")
+
     def test_nse_exception_is_logged_as_error_and_limits_coverage(self):
         dispositivi = [
             {

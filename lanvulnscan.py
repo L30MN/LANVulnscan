@@ -1173,6 +1173,42 @@ def _salva_nvd_cache(cache_path, cache_data):
         print(f"[!] Avviso: impossibile salvare la cache NVD ({e}).", flush=True)
 
 
+def carica_nvd_api_key(key_paths=None):
+    """Legge NVD_API_KEY da env var o da ~/.config/lanvulnscan/nvd_api_key (compatibile anche con sudo)."""
+    env_key = os.environ.get("NVD_API_KEY", "").strip()
+    if env_key:
+        return env_key
+
+    if key_paths is None:
+        candidati = []
+        sudo_user = os.environ.get("SUDO_USER", "").strip()
+        if sudo_user:
+            try:
+                import pwd
+                sudo_home = pwd.getpwnam(sudo_user).pw_dir
+                candidati.append(os.path.join(sudo_home, ".config", "lanvulnscan", "nvd_api_key"))
+            except (ImportError, KeyError):
+                pass
+        home_path = os.path.join(os.path.expanduser("~"), ".config", "lanvulnscan", "nvd_api_key")
+        if home_path not in candidati:
+            candidati.append(home_path)
+    else:
+        candidati = list(key_paths)
+
+    for path in candidati:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                for riga in f:
+                    pulita = riga.strip()
+                    if pulita and not pulita.startswith("#"):
+                        return pulita
+        except OSError as e:
+            print(f"[!] Avviso: impossibile leggere file NVD API key '{path}' ({e}).", flush=True)
+    return ""
+
+
 def _richiesta_nvd_json(url, timeout=25, max_retries=2, cache_path=None, sleep_fn=time.sleep, max_age_sec=86400):
     """Esegue GET verso NVD API 2.0 con cache 24h, NVD_API_KEY opzionale, retry 429/503 ed errori espliciti."""
     if cache_path is None:
@@ -1187,7 +1223,7 @@ def _richiesta_nvd_json(url, timeout=25, max_retries=2, cache_path=None, sleep_f
         print(f"[!] Errore API NVD: {msg}", flush=True)
         return {"stato": STATO_ERROR, "data": None, "errore": msg, "from_cache": False}
 
-    api_key = os.environ.get("NVD_API_KEY", "").strip()
+    api_key = carica_nvd_api_key()
     headers = {"User-Agent": "LANVulnscan/1.0"}
     if api_key:
         headers["apiKey"] = api_key
@@ -2056,7 +2092,13 @@ def main():
     devs, cves, ip_esclusi, nse_per_ip, nse_stati_per_ip, nvd_stato_per_ip = [], [], [], {}, {}, {}
     cisa_kev = carica_cisa_kev() if args.cve else {}
     cache_edb = {}
-    nvd_delay = 1.0 if os.environ.get("NVD_API_KEY", "").strip() else 6.0
+    ha_nvd_key = bool(carica_nvd_api_key())
+    nvd_delay = 1.0 if ha_nvd_key else 6.0
+    if args.cve:
+        if ha_nvd_key:
+            print("[*] NVD API key configurata (delay 1.0s).", flush=True)
+        else:
+            print("[*] Nessuna NVD API key configurata (delay 6.0s).", flush=True)
     for r in retes:
         for d in scansiona_rete(r, args.modalita, args.cve, profilo_porte=args.porte, gateway_ip=gateway_ip):
             if args.modalita == "reale" and not args.includi_me and d["ip"] in ip_locali:
