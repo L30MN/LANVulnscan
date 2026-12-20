@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from datetime import datetime
 
 from lanvulnscan.config import (
     PORTE_UDP_MIRATE,

@@ -200,6 +200,27 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
         self.assertEqual(liv, "Limitata")
         self.assertIn("errore NSE", dett)
 
+    def test_parsa_xml_nse_ssl_cert_expiration(self):
+        xml_nse = """<?xml version="1.0"?>
+        <nmaprun>
+          <host>
+            <address addr="192.168.1.1" addrtype="ipv4"/>
+            <ports>
+              <port protocol="tcp" portid="443">
+                <script id="ssl-cert" output="Subject: commonName=router.local">
+                  <table key="validity">
+                    <elem key="notAfter">2020-01-01T00:00:00</elem>
+                  </table>
+                </script>
+              </port>
+            </ports>
+          </host>
+        </nmaprun>
+        """
+        parsed = scanner.parsa_xml_nse(xml_nse)
+        findings = parsed.get("192.168.1.1", [])
+        self.assertTrue(any(f.get("tipo") == "tls_scaduto" for f in findings), f"Unexpected findings: {findings}")
+
     def test_exploit_db_missing_or_error_reports_nd(self):
         with mock.patch.object(intelligence.shutil, "which", return_value=None):
             edb_missing = intelligence.cerca_exploit_db("CVE-2024-0001")
