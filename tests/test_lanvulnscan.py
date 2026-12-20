@@ -18,7 +18,14 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT_DIR not in sys.path:
     sys.path.insert(0, ROOT_DIR)
 
-import lanvulnscan as lvs
+from lanvulnscan import (
+    classification,
+    config,
+    history,
+    intelligence,
+    reporting,
+    scanner,
+)
 
 
 def _make_fake_requests(get_side_effect):
@@ -59,21 +66,21 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cache_path = os.path.join(td, "nvd_cache.json")
             fake_req = _make_fake_requests(lambda *a, **kw: (_ for _ in ()).throw(fake_req.exceptions.Timeout("timed out")))
-            with mock.patch.object(lvs, "requests", fake_req):
+            with mock.patch.object(intelligence, "requests", fake_req):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    ris = lvs.cerca_cve_nvd(
+                    ris = intelligence.cerca_cve_nvd(
                         {"nome": "libupnp 1.6.18", "cpe": "cpe:2.3:a:libupnp_project:libupnp:1.6.18:*:*:*:*:*:*:*", "ha_versione": True},
                         "reale",
                         cache_path=cache_path,
                     )
-            self.assertEqual(ris["stato"], lvs.STATO_ERROR)
+            self.assertEqual(ris["stato"], config.STATO_ERROR)
             self.assertEqual(ris["cves"], [])
             self.assertIn("timeout", ris["errore"].lower())
             self.assertIn("timeout", buf.getvalue().lower())
 
             dev = {"porte": [80], "porte_identificate": [80], "mac": "00:1A:2B:3C:4D:5E", "nse_stati": []}
-            liv, dett = lvs.valuta_copertura_dispositivo(
+            liv, dett = classification.valuta_copertura_dispositivo(
                 dev, cve_richiesto=True, nvd_info={"errori": [f"libupnp 1.6.18: {ris['errore']}"], "saltati": []}
             )
             self.assertEqual(liv, "Limitata")
@@ -84,16 +91,16 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             cache_path = os.path.join(td, "nvd_cache.json")
             fake_req = _make_fake_requests(lambda *a, **kw: _make_response(status_code=429))
             sleeps = []
-            with mock.patch.object(lvs, "requests", fake_req):
+            with mock.patch.object(intelligence, "requests", fake_req):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
-                    ris = lvs._richiesta_nvd_json(
+                    ris = intelligence._richiesta_nvd_json(
                         "https://services.nvd.nist.gov/rest/json/cves/2.0?test=429",
                         max_retries=2,
                         cache_path=cache_path,
                         sleep_fn=sleeps.append,
                     )
-            self.assertEqual(ris["stato"], lvs.STATO_ERROR)
+            self.assertEqual(ris["stato"], config.STATO_ERROR)
             self.assertEqual(fake_req.get.call_count, 3)
             self.assertEqual(sleeps, [2, 4])
             self.assertIn("429", ris["errore"])
@@ -102,19 +109,19 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             cache_path = os.path.join(td, "nvd_cache.json")
             fake_500 = _make_fake_requests(lambda *a, **kw: _make_response(status_code=500))
-            with mock.patch.object(lvs, "requests", fake_500):
+            with mock.patch.object(intelligence, "requests", fake_500):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    ris_500 = lvs._richiesta_nvd_json("https://example.invalid/500", cache_path=cache_path)
-            self.assertEqual(ris_500["stato"], lvs.STATO_ERROR)
+                    ris_500 = intelligence._richiesta_nvd_json("https://example.invalid/500", cache_path=cache_path)
+            self.assertEqual(ris_500["stato"], config.STATO_ERROR)
             self.assertIn("500", ris_500["errore"])
 
             fake_bad_json = _make_fake_requests(
                 lambda *a, **kw: _make_response(status_code=200, json_error=ValueError("invalid json"))
             )
-            with mock.patch.object(lvs, "requests", fake_bad_json):
+            with mock.patch.object(intelligence, "requests", fake_bad_json):
                 with contextlib.redirect_stdout(io.StringIO()):
-                    ris_json = lvs._richiesta_nvd_json("https://example.invalid/badjson", cache_path=cache_path)
-            self.assertEqual(ris_json["stato"], lvs.STATO_ERROR)
+                    ris_json = intelligence._richiesta_nvd_json("https://example.invalid/badjson", cache_path=cache_path)
+            self.assertEqual(ris_json["stato"], config.STATO_ERROR)
             self.assertIn("JSON", ris_json["errore"])
 
     def test_nvd_api_key_header_and_local_cache_hit(self):
@@ -128,9 +135,9 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
 
             fake_req = _make_fake_requests(_fake_get)
             url = "https://services.nvd.nist.gov/rest/json/cves/2.0?test=cache"
-            with mock.patch.dict(os.environ, {"NVD_API_KEY": "test-secret-key"}), mock.patch.object(lvs, "requests", fake_req):
-                ris1 = lvs._richiesta_nvd_json(url, cache_path=cache_path)
-                ris2 = lvs._richiesta_nvd_json(url, cache_path=cache_path)
+            with mock.patch.dict(os.environ, {"NVD_API_KEY": "test-secret-key"}), mock.patch.object(intelligence, "requests", fake_req):
+                ris1 = intelligence._richiesta_nvd_json(url, cache_path=cache_path)
+                ris2 = intelligence._richiesta_nvd_json(url, cache_path=cache_path)
             self.assertEqual(ris1["stato"], "OK")
             self.assertFalse(ris1["from_cache"])
             self.assertEqual(captured_headers[0].get("apiKey"), "test-secret-key")
@@ -146,10 +153,10 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("NVD_API_KEY", None)
-                self.assertEqual(lvs.carica_nvd_api_key(key_paths=[key_file]), "file-secret-key")
+                self.assertEqual(intelligence.carica_nvd_api_key(key_paths=[key_file]), "file-secret-key")
 
             with mock.patch.dict(os.environ, {"NVD_API_KEY": "env-secret-key"}):
-                self.assertEqual(lvs.carica_nvd_api_key(key_paths=[key_file]), "env-secret-key")
+                self.assertEqual(intelligence.carica_nvd_api_key(key_paths=[key_file]), "env-secret-key")
 
             cache_path = os.path.join(td, "nvd_cache.json")
             captured_headers = []
@@ -160,10 +167,10 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
 
             fake_req = _make_fake_requests(_fake_get)
             with mock.patch.dict(os.environ, {}, clear=False), \
-                 mock.patch.object(lvs, "carica_nvd_api_key", return_value="file-secret-key"), \
-                 mock.patch.object(lvs, "requests", fake_req):
+                 mock.patch.object(intelligence, "carica_nvd_api_key", return_value="file-secret-key"), \
+                 mock.patch.object(intelligence, "requests", fake_req):
                 os.environ.pop("NVD_API_KEY", None)
-                ris = lvs._richiesta_nvd_json("https://services.nvd.nist.gov/rest/json/cves/2.0?test=filekey", cache_path=cache_path)
+                ris = intelligence._richiesta_nvd_json("https://services.nvd.nist.gov/rest/json/cves/2.0?test=filekey", cache_path=cache_path)
             self.assertEqual(ris["stato"], "OK")
             self.assertEqual(captured_headers[0].get("apiKey"), "file-secret-key")
 
@@ -180,32 +187,32 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             }
         ]
         buf = io.StringIO()
-        with mock.patch.object(lvs.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="nmap", timeout=60)):
+        with mock.patch.object(scanner.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="nmap", timeout=60)):
             with contextlib.redirect_stdout(buf):
-                lvs.esegui_controlli_nse(dispositivi)
+                scanner.esegui_controlli_nse(dispositivi)
         self.assertIn("Errore controllo NSE TLS", buf.getvalue())
         stati = dispositivi[0]["nse_stati"]
         self.assertEqual(len(stati), 1)
-        self.assertEqual(stati[0]["stato"], lvs.STATO_ERROR)
-        self.assertNotEqual(stati[0]["stato"], lvs.STATO_NO_FINDING)
+        self.assertEqual(stati[0]["stato"], config.STATO_ERROR)
+        self.assertNotEqual(stati[0]["stato"], config.STATO_NO_FINDING)
 
-        liv, dett = lvs.valuta_copertura_dispositivo(dispositivi[0], cve_richiesto=False, nse_stati=stati)
+        liv, dett = classification.valuta_copertura_dispositivo(dispositivi[0], cve_richiesto=False, nse_stati=stati)
         self.assertEqual(liv, "Limitata")
         self.assertIn("errore NSE", dett)
 
     def test_exploit_db_missing_or_error_reports_nd(self):
-        with mock.patch.object(lvs.shutil, "which", return_value=None):
-            edb_missing = lvs.cerca_exploit_db("CVE-2024-0001")
-        self.assertEqual(edb_missing["stato"], lvs.STATO_NOT_EXECUTED)
+        with mock.patch.object(intelligence.shutil, "which", return_value=None):
+            edb_missing = intelligence.cerca_exploit_db("CVE-2024-0001")
+        self.assertEqual(edb_missing["stato"], config.STATO_NOT_EXECUTED)
         self.assertIsNone(edb_missing["count"])
 
-        with mock.patch.object(lvs.shutil, "which", return_value="/usr/bin/searchsploit"), mock.patch.object(
-            lvs.subprocess, "run", side_effect=RuntimeError("searchsploit crashed")
+        with mock.patch.object(intelligence.shutil, "which", return_value="/usr/bin/searchsploit"), mock.patch.object(
+            intelligence.subprocess, "run", side_effect=RuntimeError("searchsploit crashed")
         ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                edb_err = lvs.cerca_exploit_db("CVE-2024-0002")
-        self.assertEqual(edb_err["stato"], lvs.STATO_ERROR)
+                edb_err = intelligence.cerca_exploit_db("CVE-2024-0002")
+        self.assertEqual(edb_err["stato"], config.STATO_ERROR)
         self.assertIsNone(edb_err["count"])
         self.assertIn("searchsploit", buf.getvalue().lower())
 
@@ -224,10 +231,10 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
                 "CVE": "CVE-2024-0001", "CVSS": 8.0, "Severità": "HIGH", "Metodo": "CPE esatto",
                 "Descrizione": "Remote code execution vulnerability in test service.",
                 "Patch_URL": "", "In_CISA_KEV": "No", "CISA_Required_Action": "",
-                "ExploitDB_Stato": lvs.STATO_NOT_EXECUTED, "ExploitDB_Disponibile": "No",
+                "ExploitDB_Stato": config.STATO_NOT_EXECUTED, "ExploitDB_Disponibile": "No",
                 "ExploitDB_Count": "N/D", "ExploitDB_ID": "", "ExploitDB_Titolo": "", "ExploitDB_URL": "",
             }]
-            lvs.salva_word(docx_path, devs, cves, "192.168.1.0/24", "reale", cve_richiesto=True)
+            reporting.salva_word(docx_path, devs, cves, "192.168.1.0/24", "reale", cve_richiesto=True)
             txt = _read_docx_text(docx_path)
             self.assertIn("N/D", txt)
             self.assertNotIn("CVE verificate", txt)
@@ -239,10 +246,10 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             "mac": "00:1A:2B:3C:4D:5E",
             "nse_stati": [],
         }
-        liv, _ = lvs.valuta_copertura_dispositivo(dev_no_cve, cve_richiesto=False)
+        liv, _ = classification.valuta_copertura_dispositivo(dev_no_cve, cve_richiesto=False)
         self.assertEqual(liv, "Completa")
 
-        liv_cve, dett_cve = lvs.valuta_copertura_dispositivo(dev_no_cve, cve_richiesto=True, nvd_info={"errori": [], "saltati": []})
+        liv_cve, dett_cve = classification.valuta_copertura_dispositivo(dev_no_cve, cve_richiesto=True, nvd_info={"errori": [], "saltati": []})
         self.assertEqual(liv_cve, "Limitata")
         self.assertIn("1080", dett_cve)
         self.assertIn("8888", dett_cve)
@@ -252,7 +259,7 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             "ip": "192.168.1.32", "mac": "AA:BB:CC:12:34:56", "vendor": "Amazon Technologies",
             "hostname": "Host-001", "porte": [], "porte_udp": [], "servizi": [], "upnp": "",
         }
-        cat, _, conf, _, _, _ = lvs.analizza_dispositivo(dev_amz)
+        cat, _, conf, _, _, _ = classification.analizza_dispositivo(dev_amz)
         self.assertEqual(cat, "Dispositivo Amazon (IoT / Smart Home)")
         self.assertEqual(conf, "Bassa")
 
@@ -260,7 +267,7 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             "ip": "192.168.1.98", "mac": "F2:11:22:33:44:55", "vendor": "MAC randomizzato (LAA)",
             "hostname": "Host-009", "porte": [62078], "porte_udp": [], "servizi": [], "upnp": "",
         }
-        cat_iso, _, conf_iso, _, _, _ = lvs.analizza_dispositivo(dev_ios_only)
+        cat_iso, _, conf_iso, _, _, _ = classification.analizza_dispositivo(dev_ios_only)
         self.assertEqual(cat_iso, "Possibile dispositivo Apple iOS/iPadOS")
         self.assertEqual(conf_iso, "Bassa")
 
@@ -268,11 +275,11 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             "ip": "192.168.1.99", "mac": "3C:22:FB:11:22:33", "vendor": "Apple",
             "hostname": "iPhone-Lab", "porte": [62078], "porte_udp": [], "servizi": [], "upnp": "",
         }
-        _, _, conf_combo, _, _, _ = lvs.analizza_dispositivo(dev_ios_combo)
+        _, _, conf_combo, _, _, _ = classification.analizza_dispositivo(dev_ios_combo)
         self.assertIn(conf_combo, ("Media", "Alta"))
 
         # MITRE: T1210 instead of T1190 in LAN context
-        mitre = lvs.mappa_mitre_attack(
+        mitre = intelligence.mappa_mitre_attack(
             {"Porte_Aperte": "8000", "Servizi": "TestHTTP 1.0"},
             [{"CVE": "CVE-2024-9999", "Descrizione": "Remote code execution via HTTP"}],
         )
@@ -296,10 +303,10 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
                 "CVE": "CVE-2024-9999", "CVSS": 9.1, "Severità": "CRITICAL", "Metodo": "CPE esatto",
                 "Descrizione": "Remote code execution vulnerability.",
                 "Patch_URL": "", "In_CISA_KEV": "No", "CISA_Required_Action": "",
-                "ExploitDB_Stato": lvs.STATO_NOT_EXECUTED, "ExploitDB_Disponibile": "No",
+                "ExploitDB_Stato": config.STATO_NOT_EXECUTED, "ExploitDB_Disponibile": "No",
                 "ExploitDB_Count": "N/D", "ExploitDB_ID": "", "ExploitDB_Titolo": "", "ExploitDB_URL": "",
             }]
-            lvs.salva_word(docx_path, devs, cves, "192.168.1.0/24", "reale", cve_richiesto=True)
+            reporting.salva_word(docx_path, devs, cves, "192.168.1.0/24", "reale", cve_richiesto=True)
             txt = _read_docx_text(docx_path)
             self.assertNotIn("CVE verificate", txt)
             self.assertIn("CVE potenzialmente applicabili", txt)
@@ -333,13 +340,13 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
             {"IP": "192.168.1.77", "CVE": "CVE-2024-2222"},
         ]
 
-        prev_snap = lvs.costruisci_snapshot("192.168.1.0/24", prev_devs, prev_cves)
-        curr_snap = lvs.costruisci_snapshot("192.168.1.0/24", curr_devs, curr_cves)
+        prev_snap = history.costruisci_snapshot("192.168.1.0/24", prev_devs, prev_cves)
+        curr_snap = history.costruisci_snapshot("192.168.1.0/24", curr_devs, curr_cves)
         self.assertEqual(prev_snap["schema_version"], 2)
         self.assertIn("mac:00:1A:2B:3C:4D:5E", prev_snap["dispositivi"])
         self.assertIn("mac:00:1A:2B:3C:4D:5E", curr_snap["dispositivi"])
 
-        diff = lvs.calcola_diff_scansioni(prev_snap, curr_snap)
+        diff = history.calcola_diff_scansioni(prev_snap, curr_snap)
         joined = "\n".join(diff)
         self.assertNotIn("Nuovi dispositivi", joined)
         self.assertNotIn("Dispositivi non più rilevati", joined)
@@ -352,7 +359,7 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
             {"IP": "192.168.1.80", "MAC": "F2:11:22:33:44:55", "Hostname": "Phone-LAA", "Vendor": "MAC randomizzato (LAA)", "Porte_Aperte": "62078"},
             {"IP": "192.168.1.81", "MAC": "00:00:00:00:00:00", "Hostname": "Host-NoMac", "Vendor": "Sconosciuto", "Porte_Aperte": "80"},
         ]
-        snap = lvs.costruisci_snapshot("192.168.1.0/24", devs, [])
+        snap = history.costruisci_snapshot("192.168.1.0/24", devs, [])
         self.assertIn("ip:192.168.1.80", snap["dispositivi"])
         self.assertIn("ip:192.168.1.81", snap["dispositivi"])
         self.assertNotIn("mac:F2:11:22:33:44:55", snap["dispositivi"])
@@ -365,12 +372,12 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
                 "192.168.1.1": {"nome": "Router-Test", "porte": ["443", "80"], "cve": ["CVE-2024-0001"]},
             },
         }
-        curr_snap = lvs.costruisci_snapshot(
+        curr_snap = history.costruisci_snapshot(
             "192.168.1.0/24",
             [{"IP": "192.168.1.1", "MAC": "00:1A:2B:3C:4D:5E", "Hostname": "Router-Test", "Vendor": "Test", "Porte_Aperte": "80, 443"}],
             [{"IP": "192.168.1.1", "CVE": "CVE-2024-0001"}],
         )
-        diff = lvs.calcola_diff_scansioni(legacy_v1, curr_snap)
+        diff = history.calcola_diff_scansioni(legacy_v1, curr_snap)
         self.assertEqual(len(diff), 1)
         self.assertIn("Nessuna variazione", diff[0])
 
@@ -385,14 +392,14 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
             }]
             initial_cves = [{"IP": "192.168.1.10", "CVE": "CVE-2024-1234"}]
 
-            lvs.aggiorna_storico_e_diff("192.168.1.0/24", initial_devs, initial_cves, "reale", history_dir=td)
+            history.aggiorna_storico_e_diff("192.168.1.0/24", initial_devs, initial_cves, "reale", history_dir=td)
             snap_path = os.path.join(td, "last_192.168.1.0_24.json")
             self.assertTrue(os.path.exists(snap_path))
             with open(snap_path, "rb") as f:
                 original_bytes = f.read()
 
             # Failed / incomplete scan must NOT overwrite previous snapshot
-            diff_failed = lvs.aggiorna_storico_e_diff(
+            diff_failed = history.aggiorna_storico_e_diff(
                 "192.168.1.0/24",
                 initial_devs,
                 [],
@@ -406,7 +413,7 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
                 self.assertEqual(f.read(), original_bytes)
 
             # Empty scan (0 devices) must NOT overwrite previous snapshot
-            diff_empty = lvs.aggiorna_storico_e_diff("192.168.1.0/24", [], [], "reale", history_dir=td)
+            diff_empty = history.aggiorna_storico_e_diff("192.168.1.0/24", [], [], "reale", history_dir=td)
             self.assertIn("preservato", " ".join(diff_empty).lower())
             with open(snap_path, "rb") as f:
                 self.assertEqual(f.read(), original_bytes)
@@ -419,14 +426,14 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
             "Vendor": "TestVendor",
             "Porte_Aperte": "80, 443",
         }]
-        snap_1000 = lvs.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top1000")
-        snap_100 = lvs.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top100")
+        snap_1000 = history.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top1000")
+        snap_100 = history.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top100")
 
-        diff_changed = lvs.calcola_diff_scansioni(snap_1000, snap_100)
+        diff_changed = history.calcola_diff_scansioni(snap_1000, snap_100)
         self.assertIn("profilo porte cambiato", diff_changed[0].lower())
         self.assertIn("top1000 -> top100", diff_changed[0])
 
-        diff_same = lvs.calcola_diff_scansioni(snap_100, lvs.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top100"))
+        diff_same = history.calcola_diff_scansioni(snap_100, history.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top100"))
         self.assertFalse(any("profilo porte cambiato" in r.lower() for r in diff_same))
 
 

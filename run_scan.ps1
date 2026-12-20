@@ -108,19 +108,24 @@ if (-not (Test-Path $localScript)) {
     Write-Error "File non trovato: $localScript"
     exit 1
 }
+$localPkgDir = Join-Path $PSScriptRoot "lanvulnscan"
+if (-not (Test-Path $localPkgDir -PathType Container)) {
+    Write-Error "Cartella package non trovata: $localPkgDir"
+    exit 1
+}
 
 $sshOpts = @("-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10")
 
-# 2. Sincronizza lanvulnscan.py sulla VM (autenticazione tramite Bitwarden SSH Agent)
-Write-Host "[*] Sincronizzazione lanvulnscan.py sulla VM..." -ForegroundColor Cyan
-& scp.exe @sshOpts $localScript "${VmUser}@${VmIp}:/home/${VmUser}/lanvulnscan.py"
+# 2. Sincronizza lanvulnscan.py e il package lanvulnscan/ sulla VM (autenticazione tramite Bitwarden SSH Agent)
+Write-Host "[*] Sincronizzazione lanvulnscan.py e lanvulnscan/ sulla VM..." -ForegroundColor Cyan
+& scp.exe -r @sshOpts $localScript $localPkgDir "${VmUser}@${VmIp}:/home/${VmUser}/"
 if ($LASTEXITCODE -ne 0) {
-    Write-Error "Errore durante scp di lanvulnscan.py."
+    Write-Error "Errore durante scp di lanvulnscan.py e lanvulnscan/."
     exit $LASTEXITCODE
 }
 
-# 3. Prepara percorsi esatti per il report
-$ts = Get-Date -Format "yyyyMMdd_HHmmss"
+# 3. Prepara percorsi esatti per il report (data e orario leggibili)
+$ts = Get-Date -Format "yyyy-MM-dd_HH-mm-ss"
 $docxName = "report_${Modalita}_${ts}.docx"
 $csvName = "report_${Modalita}_${ts}.csv"
 $cveCsvName = "report_cve_${Modalita}_${ts}.csv"
