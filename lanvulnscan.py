@@ -326,6 +326,8 @@ def cpe22_to_23(cpe22, versione_fallback=""):
         return "", False
     part, vendor, product = parti[0] or "*", parti[1] or "*", parti[2] or "*"
     version = parti[3] if len(parti) > 3 and parti[3] else "*"
+    if part == "o" and version in ("*", "-"):
+        return "", False
     if version in ("*", "-") and versione_fallback:
         m = re.match(r"^(\d+(?:\.\d+)+)", versione_fallback.strip())
         if m:
@@ -369,8 +371,10 @@ def parsa_xml_udp(xml_text):
                 if nome_serv and re.search(r"[A-Za-z0-9]", nome_serv) and nome_serv not in nomi_visti:
                     nomi_visti.add(nome_serv)
                     cpes = [c.text.strip() for c in serv_elem.findall("cpe") if c.text]
-                    cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), cpes[0] if cpes else "")
+                    cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), "")
                     cpe23, ha_versione = cpe22_to_23(cpe_scelto, versione)
+                    if prodotto.lower().startswith("portable sdk for upnp devices"):
+                        prodotto = "libupnp"
                     m_ver = re.search(r"(\d+(?:\.\d+)+)", versione or nome_serv)
                     servizi_udp.append({
                         "nome": nome_serv,
@@ -631,8 +635,10 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
                         continue
                     nomi_visti.add(nome_serv)
                     cpes = [c.text.strip() for c in serv_elem.findall("cpe") if c.text]
-                    cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), cpes[0] if cpes else "")
+                    cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), "")
                     cpe23, ha_versione = cpe22_to_23(cpe_scelto, versione)
+                    if prodotto.lower().startswith("portable sdk for upnp devices"):
+                        prodotto = "libupnp"
                     porta_num = int(port.attrib.get("portid"))
                     if porta_num == 4070 and ("amazon" in vendor.lower() or "echo" in hostname.lower()) and "nagios" in nome_serv.lower():
                         prodotto, versione, nome_serv = "Spotify Connect", "", "Spotify Connect (porta 4070)"
@@ -682,11 +688,13 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
             m_lib = re.search(r"(?:Portable SDK for UPnP devices|libupnp)[/ ](\d+(?:\.\d+)+)", dev["upnp"], re.I)
             if m_lib:
                 ver = m_lib.group(1)
-                dev["servizi"].append({"nome": f"libupnp {ver} (UPnP)", "prodotto": "libupnp", "versione_num": ver, "cpe": "", "ha_versione": False})
+                if not any(s.get("prodotto", "").lower() == "libupnp" and s.get("versione_num") == ver for s in dev["servizi"]):
+                    dev["servizi"].append({"nome": f"libupnp {ver} (UPnP)", "prodotto": "libupnp", "versione_num": ver, "cpe": "", "ha_versione": False})
             m_mini = re.search(r"MiniUPnPd[/ ](\d+(?:\.\d+)+)", dev["upnp"], re.I)
             if m_mini:
                 ver = m_mini.group(1)
-                dev["servizi"].append({"nome": f"MiniUPnPd {ver} (UPnP)", "prodotto": "miniupnpd", "versione_num": ver, "cpe": "", "ha_versione": False})
+                if not any(s.get("prodotto", "").lower() == "miniupnpd" and s.get("versione_num") == ver for s in dev["servizi"]):
+                    dev["servizi"].append({"nome": f"MiniUPnPd {ver} (UPnP)", "prodotto": "miniupnpd", "versione_num": ver, "cpe": "", "ha_versione": False})
         if (dev["hostname"] == "Sconosciuto" or re.match(r"(?i)^host-\d+(\.|$)", dev["hostname"])) and ip != "Sconosciuto":
             nome_nb = query_netbios_nome(ip)
             if nome_nb:
@@ -1684,8 +1692,12 @@ def main():
                             print(f"[3/4] {d['ip']} -> '{s['nome']}': senza versione/CPE, lookup NVD saltato.", flush=True)
                             continue
                     print(f"[3/4] {d['ip']} -> Ricerca CVE NVD per '{s['nome']}'...", flush=True)
+                    cve_viste_ip = {c["CVE"].upper() for c in cve_dev}
                     for c in cerca_cve_nvd(s, args.modalita, args.max_cve):
                         cid = c["CVE"].upper()
+                        if cid in cve_viste_ip:
+                            continue
+                        cve_viste_ip.add(cid)
                         if cid in cisa_kev:
                             c["In_CISA_KEV"] = "Sì"
                             c["CISA_Required_Action"] = cisa_kev[cid].get("requiredAction", "")
