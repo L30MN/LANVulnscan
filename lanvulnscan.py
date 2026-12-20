@@ -132,6 +132,27 @@ VENDOR_PC = (
     "acer", "microsoft", "realtek", "oneplus", "motorola", "honor", "oppo", "realme",
 )
 
+ALIAS_PRODOTTI_NVD = {
+    "portable sdk for upnp devices": "libupnp",
+    "miniupnpd": "miniupnpd",
+    "dropbear sshd": "dropbear_ssh",
+    "busybox httpd": "busybox",
+    "apache httpd": "http_server",
+    "microsoft iis httpd": "internet_information_services",
+    "boa httpd": "boa",
+    "goahead-webs": "goahead",
+}
+
+
+def normalizza_prodotto_nvd(prodotto):
+    """Mappa banner nmap comuni al nome prodotto canonico usato su NIST NVD."""
+    p = (prodotto or "").strip()
+    p_low = p.lower()
+    for prefisso, canonico in ALIAS_PRODOTTI_NVD.items():
+        if p_low.startswith(prefisso):
+            return canonico
+    return p
+
 
 # ==========================================
 # 2. RETE LOCALE & DISCOVERY NOMI
@@ -373,8 +394,7 @@ def parsa_xml_udp(xml_text):
                     cpes = [c.text.strip() for c in serv_elem.findall("cpe") if c.text]
                     cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), "")
                     cpe23, ha_versione = cpe22_to_23(cpe_scelto, versione)
-                    if prodotto.lower().startswith("portable sdk for upnp devices"):
-                        prodotto = "libupnp"
+                    prodotto = normalizza_prodotto_nvd(prodotto)
                     m_ver = re.search(r"(\d+(?:\.\d+)+)", versione or nome_serv)
                     servizi_udp.append({
                         "nome": nome_serv,
@@ -637,8 +657,7 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
                     cpes = [c.text.strip() for c in serv_elem.findall("cpe") if c.text]
                     cpe_scelto = next((c for c in cpes if c.startswith("cpe:/a:")), "")
                     cpe23, ha_versione = cpe22_to_23(cpe_scelto, versione)
-                    if prodotto.lower().startswith("portable sdk for upnp devices"):
-                        prodotto = "libupnp"
+                    prodotto = normalizza_prodotto_nvd(prodotto)
                     porta_num = int(port.attrib.get("portid"))
                     if porta_num == 4070 and ("amazon" in vendor.lower() or "echo" in hostname.lower()) and "nagios" in nome_serv.lower():
                         prodotto, versione, nome_serv = "Spotify Connect", "", "Spotify Connect (porta 4070)"
