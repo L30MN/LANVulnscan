@@ -25,3 +25,6 @@ RUNBOOK.it.md
 # Local scan history (Diff) and local launcher config
 .lanvulnscan_history/
 run_scan.local.json
+
+# Temporary scratch files
+scratch/
