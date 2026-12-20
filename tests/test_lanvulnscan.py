@@ -282,5 +282,124 @@ class TestStep1ReliabilityAndRigor(unittest.TestCase):
             self.assertNotIn("T1190", txt)
 
 
+class TestStep2HistoryAndDiff(unittest.TestCase):
+    def test_dhcp_ip_change_same_mac_has_no_false_new_or_disappeared(self):
+        prev_devs = [{
+            "IP": "192.168.1.50",
+            "MAC": "00:1A:2B:3C:4D:5E",
+            "Hostname": "Stampante-Ufficio",
+            "Vendor": "TestVendor",
+            "Porte_Aperte": "80, 631",
+        }]
+        prev_cves = [{"IP": "192.168.1.50", "CVE": "CVE-2024-1111"}]
+        curr_devs = [{
+            "IP": "192.168.1.77",
+            "MAC": "00:1a:2b:3c:4d:5e",
+            "Hostname": "Stampante-Ufficio",
+            "Vendor": "TestVendor",
+            "Porte_Aperte": "80, 631, 9100",
+        }]
+        curr_cves = [
+            {"IP": "192.168.1.77", "CVE": "CVE-2024-1111"},
+            {"IP": "192.168.1.77", "CVE": "CVE-2024-2222"},
+        ]
+
+        prev_snap = lvs.costruisci_snapshot("192.168.1.0/24", prev_devs, prev_cves)
+        curr_snap = lvs.costruisci_snapshot("192.168.1.0/24", curr_devs, curr_cves)
+        self.assertEqual(prev_snap["schema_version"], 2)
+        self.assertIn("mac:00:1A:2B:3C:4D:5E", prev_snap["dispositivi"])
+        self.assertIn("mac:00:1A:2B:3C:4D:5E", curr_snap["dispositivi"])
+
+        diff = lvs.calcola_diff_scansioni(prev_snap, curr_snap)
+        joined = "\n".join(diff)
+        self.assertNotIn("Nuovi dispositivi", joined)
+        self.assertNotIn("Dispositivi non più rilevati", joined)
+        self.assertIn("cambio IP DHCP 192.168.1.50 -> 192.168.1.77", joined)
+        self.assertIn("nuove porte aperte (9100)", joined)
+        self.assertIn("nuove CVE rilevate (CVE-2024-2222)", joined)
+
+    def test_randomized_and_missing_mac_fallback_to_ip_key(self):
+        devs = [
+            {"IP": "192.168.1.80", "MAC": "F2:11:22:33:44:55", "Hostname": "Phone-LAA", "Vendor": "MAC randomizzato (LAA)", "Porte_Aperte": "62078"},
+            {"IP": "192.168.1.81", "MAC": "00:00:00:00:00:00", "Hostname": "Host-NoMac", "Vendor": "Sconosciuto", "Porte_Aperte": "80"},
+        ]
+        snap = lvs.costruisci_snapshot("192.168.1.0/24", devs, [])
+        self.assertIn("ip:192.168.1.80", snap["dispositivi"])
+        self.assertIn("ip:192.168.1.81", snap["dispositivi"])
+        self.assertNotIn("mac:F2:11:22:33:44:55", snap["dispositivi"])
+
+    def test_legacy_v1_snapshot_migrates_without_false_diff(self):
+        legacy_v1 = {
+            "timestamp": "2026-12-01 10:00:00",
+            "rete": "192.168.1.0/24",
+            "dispositivi": {
+                "192.168.1.1": {"nome": "Router-Test", "porte": ["443", "80"], "cve": ["CVE-2024-0001"]},
+            },
+        }
+        curr_snap = lvs.costruisci_snapshot(
+            "192.168.1.0/24",
+            [{"IP": "192.168.1.1", "MAC": "00:1A:2B:3C:4D:5E", "Hostname": "Router-Test", "Vendor": "Test", "Porte_Aperte": "80, 443"}],
+            [{"IP": "192.168.1.1", "CVE": "CVE-2024-0001"}],
+        )
+        diff = lvs.calcola_diff_scansioni(legacy_v1, curr_snap)
+        self.assertEqual(len(diff), 1)
+        self.assertIn("Nessuna variazione", diff[0])
+
+    def test_failed_or_empty_scan_preserves_previous_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            initial_devs = [{
+                "IP": "192.168.1.10",
+                "MAC": "00:1A:2B:3C:4D:5E",
+                "Hostname": "Device-A",
+                "Vendor": "Test",
+                "Porte_Aperte": "80, 443",
+            }]
+            initial_cves = [{"IP": "192.168.1.10", "CVE": "CVE-2024-1234"}]
+
+            lvs.aggiorna_storico_e_diff("192.168.1.0/24", initial_devs, initial_cves, "reale", history_dir=td)
+            snap_path = os.path.join(td, "last_192.168.1.0_24.json")
+            self.assertTrue(os.path.exists(snap_path))
+            with open(snap_path, "rb") as f:
+                original_bytes = f.read()
+
+            # Failed / incomplete scan must NOT overwrite previous snapshot
+            diff_failed = lvs.aggiorna_storico_e_diff(
+                "192.168.1.0/24",
+                initial_devs,
+                [],
+                "reale",
+                history_dir=td,
+                scansione_valida=False,
+                motivo_invalida="errori API NVD",
+            )
+            self.assertIn("preservato", " ".join(diff_failed).lower())
+            with open(snap_path, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
+
+            # Empty scan (0 devices) must NOT overwrite previous snapshot
+            diff_empty = lvs.aggiorna_storico_e_diff("192.168.1.0/24", [], [], "reale", history_dir=td)
+            self.assertIn("preservato", " ".join(diff_empty).lower())
+            with open(snap_path, "rb") as f:
+                self.assertEqual(f.read(), original_bytes)
+
+    def test_port_profile_change_adds_diff_note(self):
+        devs = [{
+            "IP": "192.168.1.1",
+            "MAC": "00:1A:2B:3C:4D:5E",
+            "Hostname": "Router-Test",
+            "Vendor": "TestVendor",
+            "Porte_Aperte": "80, 443",
+        }]
+        snap_1000 = lvs.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top1000")
+        snap_100 = lvs.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top100")
+
+        diff_changed = lvs.calcola_diff_scansioni(snap_1000, snap_100)
+        self.assertIn("profilo porte cambiato", diff_changed[0].lower())
+        self.assertIn("top1000 -> top100", diff_changed[0])
+
+        diff_same = lvs.calcola_diff_scansioni(snap_100, lvs.costruisci_snapshot("192.168.1.0/24", devs, [], profilo_porte="top100"))
+        self.assertFalse(any("profilo porte cambiato" in r.lower() for r in diff_same))
+
+
 if __name__ == "__main__":
     unittest.main()
