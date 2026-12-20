@@ -20,17 +20,20 @@ Operational guide to run authorized network scans from a **Kali Linux VM**, clas
    - Targeted NSE checks (automatic): runs `ssl-cert,ssl-enum-ciphers` on `443`/`8443`, `smb2-security-mode` on `445`, and `snmp-info` on `161/udp` (root-only), feeding findings into the risk score and Section 2.
    - Extracts IP, MAC, `Vendor` (with automatic randomized LAA MAC detection), hostname, open ports, services, and application `<cpe>` tags (`cpe:/a:...` converted to CPE 2.3).
    - Enriches unknown hostnames and UPnP services by querying **UPnP/SSDP** (`239.255.255.250:1900`), **NetBIOS** (`137/UDP`), and **mDNS** (`5353/UDP`), and excludes the scanner VM's own IP by default (override with `--includi-me`).
-3. **V2 Weighted Classification + Vendor + Gateway**:
+3. **V2 Weighted Classification + Vendor + Gateway + Confidence**:
    - Weights: **MAC OUI = +3** (5 known vendors), **Port = +2** (6 typical non-PC ports), **Hostname = +1** (9 keywords), plus automatic **Router / Gateway** detection and `nmap`'s `Vendor` database (network gear, cameras, printers, NAS, IoT/home automation, Smart TV/media, private-MAC smartphones/PCs).
+   - Attaches a **`Alta` / `Media` / `Bassa` Classification Confidence** rating (e.g., vendor-only matches stay conservative).
    - **Standard PCs / devices** (`Score: 0`) are **included by default** (exclude with `--solo-non-pc`).
    - Anti-false-positive filter (disable with `--includi-dubbi`): ignores port `5000` when paired with `airtunes`/`airplay`/`controlcenter` or randomized-MAC devices with no other clues.
-4. **Multi-Factor Risk Scoring (`Indice_Rischio` 0–100)**:
+4. **Multi-Factor Risk Scoring (`Indice_Rischio` 0–100) + Analysis Coverage**:
    - Computes a **0–100 Composite Risk Index** via a weighted average of critical ports (`PORTE_RISCHIO`), verified **CVE/CVSS** scores, and device context (role, active UPnP, exposed service count), mapped to **`Alto` / `Medio` / `Basso` / `Nessuno`**.
+   - Reports **Analysis Coverage** separately (only against checks planned for that scan/device) and tracks explicit check states (`FINDING`, `NO_FINDING`, `NOT_EXECUTED`, `ERROR`): missing `searchsploit` or errors report `N/D` (never `No`/`0`).
 5. **NIST NVD API 2.0 CVE Lookup (`--cve`)**:
    - In `--modalita reale`: uses **exact `cpeName` only** (from `nmap -sV` or automatically resolved via **NVD CPE API 2.0** for versioned services such as `libupnp` from UPnP; unversioned services are skipped to avoid false positives), excludes `Rejected`/`disputed`/`unsupported` or OS-bound entries, and sorts by descending CVSS.
    - In `--modalita simulazione`: uses `keywordSearch` while verifying that the service name appears in vulnerable configurations.
 6. **Threat Context & Export**:
    - Enriches CVEs with **Exploit-DB** (`searchsploit --cve`, optional when installed locally), **CISA KEV** (24h local cache in `~/.cache/cisa_kev.json` + official `requiredAction`), NVD `Patch`/`Vendor Advisory` links, and rule-based defensive **MITRE ATT&CK** mapping.
+   - Saves **MAC-keyed Scan Diff (Snapshot Schema v2)** snapshots in `.lanvulnscan_history/` (gitignored), falling back to IP only when MAC is missing or randomized LAA so DHCP IP changes don't trigger false new/disappeared hosts. Includes backward-compatible v1→v2 migration, notes `--porte` profile changes, writes atomically, and **never overwrites** the previous snapshot on empty or failed scans.
    - **Always** generates a formatted, color-coded **Word (`.docx`)** report (zero external dependencies, pure `zipfile` + OOXML; **no Excel output**). Silent PCs/smartphones (0 open ports, 0 services, 0 CVEs) are summarized in a single line.
    - Optionally exports UTF-8 CSVs (`--out`, `--out-cve`).
 
@@ -64,7 +67,7 @@ Operational guide to run authorized network scans from a **Kali Linux VM**, clas
 
 Quick check on Kali VM:
 ```bash
-python3 -m py_compile ~/lanvulnscan.py && which nmap && python3 -c "import requests; print(requests.__version__)"
+python3 -m compileall -q ~/lanvulnscan.py ~/lanvulnscan && which nmap && python3 -c "import requests; print(requests.__version__)"
 ```
 
 ### Bridged + `sudo` vs NAT (Plan B)
@@ -162,7 +165,7 @@ sudo python3 ~/lanvulnscan.py --modalita reale --rete 192.168.1.0/24 --solo-non-
 - **Optional CSVs (`--out`, `--out-cve`)**:
   - Standard PCs have `Score: 0`, but their `Rischio` and `Indice_Rischio` (0–100) are still computed from open ports, CVEs, and context.
   - When opening in localized Excel, import using `65001: Unicode (UTF-8)` to preserve accents.
-- **NIST NVD Rate Limit**: the script sleeps `6` seconds between NVD API calls (`time.sleep(6)`). With many hosts and `--cve`, scans take longer: run a base scan first, then target specific hosts or use `--solo-non-pc`.
+- **NIST NVD Rate Limit & `NVD_API_KEY`**: without an API key, the script sleeps `6.0` seconds between NVD API calls. Setting `NVD_API_KEY` or storing a free key (`chmod 600`) in `~/.config/lanvulnscan/nvd_api_key` (automatically detected even under `sudo` via `SUDO_USER`) lowers the delay to `1.0` second. Responses are cached locally for 24h and retried with backoff on HTTP `429`/`503`. With many hosts and `--cve`, run a base scan first, then target specific hosts or use `--solo-non-pc`.
 - **`keywordSearch` vs `cpeName` Limitations**:
   - In `simulazione`, `keywordSearch` may return generic CVEs.
   - In `reale`, `cpeName` requires a versioned CPE (from `nmap -sV` or NVD CPE API 2.0): unversioned services (e.g., `CherryPy wsgiserver`) are skipped to avoid false positives, and banner-based CVEs should always be verified against vendor-backported patches.
