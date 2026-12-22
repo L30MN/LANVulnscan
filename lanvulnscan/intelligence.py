@@ -232,21 +232,22 @@ def _richiesta_nvd_json(url, timeout=25, max_retries=2, cache_path=None, sleep_f
 
 def risolvi_cpe_nvd(prodotto, versione_num, cache_path=None, sleep_fn=time.sleep):
     """Tenta di risolvere il CPE 2.3 ufficiale su NVD CPE API 2.0 per servizi con versione nota."""
-    if not prodotto or not versione_num:
+    ver_clean = (versione_num or "").split("/")[0].strip()
+    if not prodotto or not ver_clean:
         return "", STATO_NOT_EXECUTED, "prodotto o versione mancante", False
     prod_clean = re.sub(r"\b(?:corp|inc|ltd|20\d\d)\b", "", prodotto, flags=re.I)
-    prod_clean = re.sub(r"[^A-Za-z0-9._/ -]+", " ", prod_clean)
+    prod_clean = re.sub(r"[^A-Za-z0-9._ -]+", " ", prod_clean)
     prod_clean = " ".join(prod_clean.split())
     if not prod_clean:
         return "", STATO_NOT_EXECUTED, "nome prodotto vuoto dopo pulizia", False
-    url = f"https://services.nvd.nist.gov/rest/json/cpes/2.0?keywordSearch={quote(f'{prod_clean} {versione_num}', safe='')}&resultsPerPage=10"
+    url = f"https://services.nvd.nist.gov/rest/json/cpes/2.0?keywordSearch={quote(f'{prod_clean} {ver_clean}', safe='')}&resultsPerPage=10"
     resp = _richiesta_nvd_json(url, timeout=20, cache_path=cache_path, sleep_fn=sleep_fn)
     if resp["stato"] != "OK":
         return "", STATO_ERROR, resp["errore"], resp["from_cache"]
     for item in resp["data"].get("products", []):
         cpe_name = item.get("cpe", {}).get("cpeName", "")
         parts = cpe_name.split(":")
-        if len(parts) > 5 and parts[5] == versione_num:
+        if len(parts) > 5 and parts[5] == ver_clean:
             return cpe_name, STATO_FINDING, "", resp["from_cache"]
     return "", STATO_NO_FINDING, "", resp["from_cache"]
 

@@ -201,7 +201,10 @@ def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita
         if "554" in porte_tcp_set:
             spiegazioni.append("• RTSP (porta 554): flusso video tipico di telecamere IP, spesso non cifrato.")
         if "5000" in porte_tcp_set:
-            spiegazioni.append("• Porta 5000 esposta: pannello web tipico di NAS o servizio HTTP locale.")
+            if any(k in serv_str.lower() for k in ("airtunes", "airplay", "controlcenter")):
+                spiegazioni.append("• Porta 5000 (AirPlay / AirTunes): servizio multimediale Apple locale (non un pannello NAS).")
+            else:
+                spiegazioni.append("• Porta 5000 esposta: pannello web tipico di NAS o servizio HTTP locale.")
         if "80" in porte_tcp_set:
             spiegazioni.append("• Pannello web HTTP (porta 80) non cifrato.")
         if "22" in porte_tcp_set:

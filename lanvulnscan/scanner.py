@@ -335,12 +335,35 @@ def parsa_xml_nse(xml_text):
                     "azione": "Abilitare SMB signing obbligatorio nella configurazione Windows/Samba.",
                 })
         elif sid == "snmp-info":
-            if (out_txt or "").strip():
-                out_list.append({
-                    "tipo": "snmp_pubblico", "livello": "Alto", "porta": "161/udp",
-                    "dettaglio": "SNMP risponde senza autenticazione (community di default es. public)",
-                    "azione": "Disabilitare SNMP o migrare a SNMPv3 con autenticazione e cifratura.",
-                })
+            raw_out = (out_txt or "").strip()
+            if raw_out:
+                kv = {
+                    e.attrib.get("key", "").lower(): (e.text or "").strip()
+                    for e in script_elem.findall(".//elem")
+                    if e.attrib.get("key")
+                }
+                is_v3_discovery = (
+                    any(k in kv for k in ("engineiddata", "engineidformat", "snmpengineboots", "snmpenginetime"))
+                    or any(k in out_l for k in ("engineiddata", "engineidformat", "snmpengineboots", "snmpenginetime"))
+                )
+                has_community_data = any(k in kv for k in ("community", "sysdescr", "sysname"))
+                if is_v3_discovery and not has_community_data:
+                    uptime_val = kv.get("snmpenginetime", "")
+                    if not uptime_val:
+                        m_up = re.search(r"snmpEngineTime:\s*([^\r\n]+)", raw_out)
+                        uptime_val = m_up.group(1).strip() if m_up else ""
+                    uptime_txt = f", uptime: {uptime_val}" if uptime_val else ""
+                    out_list.append({
+                        "tipo": "snmp_v3_discovery", "livello": "Basso", "porta": "161/udp",
+                        "dettaglio": f"SNMPv3 engine discovery attivo (espone metadati vendor/MAC{uptime_txt}; non conferma accesso 'public')",
+                        "azione": "Limitare l'accesso SNMP (161/udp) con ACL/VLAN alla sola rete di gestione o monitoraggio.",
+                    })
+                else:
+                    out_list.append({
+                        "tipo": "snmp_pubblico", "livello": "Alto", "porta": "161/udp",
+                        "dettaglio": "SNMP risponde senza autenticazione (community di default es. public)",
+                        "azione": "Disabilitare SNMP o migrare a SNMPv3 con autenticazione e cifratura.",
+                    })
 
     for host in radice.findall("host"):
         ip = ""
@@ -541,7 +564,9 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
             elif addr.attrib.get("addrtype") == "mac":
                 mac = addr.attrib.get("addr")
                 vendor = addr.attrib.get("vendor", "").strip() or "Sconosciuto"
-        if vendor == "Sconosciuto" and is_mac_randomizzato(mac):
+        if mac.upper().startswith("00:00:5E:00:01:"):
+            vendor = "MAC virtuale VRRP (gateway ridondato)"
+        elif vendor == "Sconosciuto" and is_mac_randomizzato(mac):
             vendor = "MAC randomizzato (LAA)"
 
         host_elem = host.find("hostnames/hostname")

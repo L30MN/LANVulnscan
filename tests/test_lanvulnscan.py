@@ -458,5 +458,83 @@ class TestStep2HistoryAndDiff(unittest.TestCase):
         self.assertFalse(any("profilo porte cambiato" in r.lower() for r in diff_same))
 
 
+class TestSchoolAuditFixes(unittest.TestCase):
+    def test_snmp_v3_discovery_not_labeled_as_public(self):
+        xml_v3 = """<?xml version="1.0"?>
+        <nmaprun>
+          <host>
+            <address addr="192.0.2.22" addrtype="ipv4"/>
+            <ports>
+              <port protocol="udp" portid="161">
+                <script id="snmp-info" output="enterprise: TestVendor&#10;engineIDData: 00:1a:2b:3c:4d:99&#10;snmpEngineTime: 836d21h41m53s">
+                  <elem key="enterprise">TestVendor</elem>
+                  <elem key="engineIDData">00:1a:2b:3c:4d:99</elem>
+                  <elem key="snmpEngineTime">836d21h41m53s</elem>
+                </script>
+              </port>
+            </ports>
+          </host>
+        </nmaprun>
+        """
+        findings = scanner.parsa_xml_nse(xml_v3).get("192.0.2.22", [])
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["tipo"], "snmp_v3_discovery")
+        self.assertEqual(findings[0]["livello"], "Basso")
+        self.assertIn("836d21h41m53s", findings[0]["dettaglio"])
+        self.assertIn("non conferma accesso 'public'", findings[0]["dettaglio"])
+
+    def test_risolvi_cpe_nvd_sanitizes_slash_in_version_and_product(self):
+        seen_urls = []
+
+        def _fake_get(url, headers=None, timeout=None):
+            seen_urls.append(url)
+            return _make_response(status_code=200, json_data={"products": []})
+
+        fake_req = _make_fake_requests(_fake_get)
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(intelligence, "requests", fake_req):
+            cache_path = os.path.join(td, "nvd_cache.json")
+            _, st, _, _ = intelligence.risolvi_cpe_nvd("Sendmail smtpd/local", "8.14.3/8.14.3", cache_path=cache_path)
+        self.assertEqual(st, config.STATO_NO_FINDING)
+        self.assertTrue(seen_urls)
+        self.assertNotIn("%2F", seen_urls[0])
+        self.assertIn("8.14.3", seen_urls[0])
+
+    def test_port_5000_airtunes_description_and_vrrp_vendor(self):
+        with tempfile.TemporaryDirectory() as td:
+            docx_path = os.path.join(td, "airtunes.docx")
+            devs = [{
+                "IP": "192.0.2.62", "Hostname": "MACBOOKPRO-TEST", "MAC": "00:1A:2B:00:11:22", "Vendor": "Apple",
+                "Categoria": "PC / Dispositivo standard", "Confidenza": "Bassa", "Score": 0, "Rischio": "Basso",
+                "Indice_Rischio": 39, "Dettaglio_Rischio": "Porte: 45",
+                "Copertura": "Completa (tutti i controlli previsti eseguiti)", "Copertura_Livello": "Completa",
+                "Porte_Aperte": "5000", "Porte_TCP": "5000", "Porte_UDP": "", "Servizi": "AirTunes rtspd 710.79.1",
+                "UPnP": "", "Controlli_NSE": "", "Indizi": "", "Note_Rischio": "",
+            }]
+            reporting.salva_word(docx_path, devs, [], "192.0.2.0/24", "reale", cve_richiesto=True)
+            txt = _read_docx_text(docx_path)
+            self.assertIn("AirPlay / AirTunes", txt)
+            self.assertNotIn("pannello web tipico di NAS", txt)
+
+        xml_vrrp = """<?xml version="1.0"?>
+        <nmaprun>
+          <host>
+            <status state="up"/>
+            <address addr="192.0.2.1" addrtype="ipv4"/>
+            <address addr="00:00:5E:00:01:01" addrtype="mac" vendor="Icann, Iana Department"/>
+            <ports/>
+          </host>
+        </nmaprun>
+        """
+        fake_proc = types.SimpleNamespace(stdout=xml_vrrp, stderr="", returncode=0)
+        with mock.patch.object(scanner.subprocess, "run", return_value=fake_proc), \
+             mock.patch.object(scanner, "scansiona_udp_mirata", return_value={}), \
+             mock.patch.object(scanner, "esegui_controlli_nse"), \
+             mock.patch.object(scanner, "scopri_ssdp_upnp", return_value={}), \
+             mock.patch.object(scanner, "query_netbios_nome", return_value=""), \
+             mock.patch.object(scanner, "query_mdns_ptr", return_value=""):
+            devs_out = scanner.scansiona_rete("192.0.2.1", modalita="reale", rileva_servizi=False)
+        self.assertEqual(devs_out[0]["vendor"], "MAC virtuale VRRP (gateway ridondato)")
+
+
 if __name__ == "__main__":
     unittest.main()
