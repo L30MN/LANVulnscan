@@ -499,6 +499,17 @@ def esegui_controlli_nse(dispositivi):
         d["nse_stati"].extend(stati_per_ip.get(ip, []))
 
 
+def _pulisci_banner(raw, max_len=140):
+    """Normalizza e tronca una stringa di banner NSE eliminando newline e caratteri di controllo."""
+    testo = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", "", str(raw or ""))
+    testo = " ".join(testo.split())
+    if not testo:
+        return ""
+    if len(testo) > max_len:
+        return testo[: max_len - 3].rstrip() + "..."
+    return testo
+
+
 def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_servizi=False, profilo_porte="veloce", gateway_ip=""):
     porte_args, desc_porte = costruisci_argomenti_porte(profilo_porte)
     if modalita == "simulazione":
@@ -512,7 +523,7 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
                 {"controllo": "TLS (443)", "stato": STATO_FINDING, "dettaglio": "1 rilievo/i rilevato/i"},
                 {"controllo": "SNMP (161/udp)", "stato": STATO_FINDING, "dettaglio": "1 rilievo/i rilevato/i"},
             ]},
-            {"ip": "192.168.1.10", "mac": "3C:22:FB:11:22:33", "vendor": "Apple", "hostname": "MacBook-Pro", "porte": [22, 443], "porte_identificate": [22, 443], "porte_udp": [], "servizi": [{"nome": "OpenSSH", "cpe": "", "ha_versione": False}], "upnp": "", "nse": [], "nse_stati": [
+            {"ip": "192.168.1.10", "mac": "3C:22:FB:11:22:33", "vendor": "Apple", "hostname": "MacBook-Pro", "porte": [22, 443], "porte_identificate": [22, 443], "porte_udp": [], "servizi": [{"nome": "OpenSSH", "cpe": "", "ha_versione": False}], "banner": ["22/tcp: SSH-2.0-OpenSSH_9.6"], "upnp": "", "nse": [], "nse_stati": [
                 {"controllo": "TLS (443)", "stato": STATO_NO_FINDING, "dettaglio": "eseguito — nessun problema rilevato"},
             ]},
             {"ip": "192.168.1.15", "mac": "B4:A3:82:44:55:66", "vendor": "Hikvision", "hostname": "IPC-Ingresso", "porte": [80, 554], "porte_identificate": [80, 554], "porte_udp": [], "servizi": [{"nome": "Hikvision", "cpe": "", "ha_versione": False}], "upnp": "", "nse": [], "nse_stati": []},
@@ -532,7 +543,7 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
         print("[!] Avviso: profilo 'tutte' (-p-) su una sottorete CIDR può richiedere molto tempo; consigliato su un singolo IP.", flush=True)
     comando = ["nmap", "-sT", *porte_args, "-oX", "-"]
     if rileva_servizi:
-        comando.insert(2, "-sV")
+        comando[2:2] = ["-sV", "--script=banner", "--script-timeout", "5s"]
     comando.extend(sottorete.split())
 
     print(f"[1/4] Scansione nmap su {sottorete} (porte: {desc_porte})...", flush=True)
@@ -574,11 +585,17 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
             hostname = host_elem.attrib.get("name")
 
         porte_aperte, porte_identificate, servizi_trovati, nomi_visti = [], [], [], set()
+        banner_trovati = []
         for port in host.findall("ports/port"):
             stato_porta = port.find("state")
             if stato_porta is not None and stato_porta.attrib.get("state") == "open":
                 porta_num = int(port.attrib.get("portid"))
                 porte_aperte.append(porta_num)
+                for sc in port.findall("script"):
+                    if sc.attrib.get("id") == "banner":
+                        b_pulito = _pulisci_banner(sc.attrib.get("output", ""))
+                        if b_pulito:
+                            banner_trovati.append(f"{porta_num}/tcp: {b_pulito}")
                 serv_elem = port.find("service")
                 if serv_elem is not None:
                     prodotto = serv_elem.attrib.get("product", "").strip()
@@ -616,6 +633,7 @@ def scansiona_rete(sottorete="192.168.1.0/24", modalita="simulazione", rileva_se
             "porte_identificate": porte_identificate,
             "porte_udp": [],
             "servizi": servizi_trovati,
+            "banner": banner_trovati,
             "upnp": "",
             "nse": [],
             "nse_stati": [],

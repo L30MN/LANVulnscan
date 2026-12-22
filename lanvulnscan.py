@@ -155,6 +155,7 @@ def main():
                 "Porte_TCP": porte_tcp_str,
                 "Porte_UDP": porte_udp_str,
                 "Servizi": ", ".join(s["nome"] for s in d["servizi"]),
+                "Banner": "; ".join(d.get("banner", [])),
                 "UPnP": d.get("upnp", ""),
                 "Controlli_NSE": "; ".join(f"{x['porta']}: {x['dettaglio']}" for x in nse_dev),
                 "Indizi": ", ".join(ind),

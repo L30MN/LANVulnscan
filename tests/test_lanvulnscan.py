@@ -535,6 +535,70 @@ class TestSchoolAuditFixes(unittest.TestCase):
             devs_out = scanner.scansiona_rete("192.0.2.1", modalita="reale", rileva_servizi=False)
         self.assertEqual(devs_out[0]["vendor"], "MAC virtuale VRRP (gateway ridondato)")
 
+    def test_nmap_banner_script_extracted_and_rendered(self):
+        long_banner = "220 " + ("A" * 200)
+        xml_banner = f"""<?xml version="1.0"?>
+        <nmaprun>
+          <host>
+            <status state="up"/>
+            <address addr="192.0.2.23" addrtype="ipv4"/>
+            <address addr="00:1A:2B:3C:4D:23" addrtype="mac" vendor="TestVendor"/>
+            <ports>
+              <port protocol="tcp" portid="22">
+                <state state="open"/>
+                <service name="ssh" product="OpenSSH" version="9.3"/>
+                <script id="banner" output="SSH-2.0-OpenSSH_9.3p1&#10;"/>
+              </port>
+              <port protocol="tcp" portid="21">
+                <state state="open"/>
+                <service name="ftp" product="vsftpd" version="2.2.2"/>
+                <script id="banner" output="{long_banner}"/>
+              </port>
+            </ports>
+          </host>
+        </nmaprun>
+        """
+        cmds_seen = []
+
+        def _fake_run(cmd, **kw):
+            cmds_seen.append(list(cmd))
+            return types.SimpleNamespace(stdout=xml_banner, stderr="", returncode=0)
+
+        with mock.patch.object(scanner.subprocess, "run", side_effect=_fake_run), \
+             mock.patch.object(scanner, "scansiona_udp_mirata", return_value={}), \
+             mock.patch.object(scanner, "esegui_controlli_nse"), \
+             mock.patch.object(scanner, "scopri_ssdp_upnp", return_value={}), \
+             mock.patch.object(scanner, "query_netbios_nome", return_value=""), \
+             mock.patch.object(scanner, "query_mdns_ptr", return_value=""):
+            devs_sv = scanner.scansiona_rete("192.0.2.23", modalita="reale", rileva_servizi=True)
+            scanner.scansiona_rete("192.0.2.23", modalita="reale", rileva_servizi=False)
+
+        self.assertIn("--script=banner", cmds_seen[0])
+        self.assertIn("--script-timeout", cmds_seen[0])
+        self.assertNotIn("--script=banner", cmds_seen[1])
+
+        banners = devs_sv[0]["banner"]
+        self.assertEqual(len(banners), 2)
+        self.assertEqual(banners[0], "22/tcp: SSH-2.0-OpenSSH_9.3p1")
+        self.assertTrue(banners[1].startswith("21/tcp: 220 ") and banners[1].endswith("..."))
+        # Raw banner must NOT pollute NVD service list
+        self.assertEqual({s["nome"] for s in devs_sv[0]["servizi"]}, {"OpenSSH 9.3", "vsftpd 2.2.2"})
+
+        with tempfile.TemporaryDirectory() as td:
+            docx_path = os.path.join(td, "banner.docx")
+            devs = [{
+                "IP": "192.0.2.23", "Hostname": "Switch-Test", "MAC": "00:1A:2B:3C:4D:23", "Vendor": "TestVendor",
+                "Categoria": "Router / Apparato di rete", "Confidenza": "Bassa", "Score": 3, "Rischio": "Basso",
+                "Indice_Rischio": 30, "Dettaglio_Rischio": "Porte: 20",
+                "Copertura": "Completa", "Copertura_Livello": "Completa",
+                "Porte_Aperte": "21, 22", "Porte_TCP": "21, 22", "Porte_UDP": "", "Servizi": "OpenSSH 9.3, vsftpd 2.2.2",
+                "Banner": "; ".join(banners), "UPnP": "", "Controlli_NSE": "", "Indizi": "", "Note_Rischio": "",
+            }]
+            reporting.salva_word(docx_path, devs, [], "192.0.2.0/24", "reale", cve_richiesto=True)
+            txt = _read_docx_text(docx_path)
+            self.assertIn("Banner grezzi (NSE)", txt)
+            self.assertIn("SSH-2.0-OpenSSH_9.3p1", txt)
+
 
 if __name__ == "__main__":
     unittest.main()

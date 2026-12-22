@@ -180,6 +180,8 @@ def salva_word(percorso_docx, risultati, risultati_cve, rete_target="", modalita
         scheda.extend([
             ["Servizi software rilevati", r.get("Servizi") or "Nessuno rilevato"],
         ])
+        if r.get("Banner"):
+            scheda.append(["Banner grezzi (NSE)", r["Banner"]])
         if r.get("UPnP"):
             scheda.append(["Dettagli UPnP / SSDP", r["UPnP"]])
         if r.get("Indizi"):
